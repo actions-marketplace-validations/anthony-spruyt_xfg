@@ -1,6 +1,7 @@
 import type { RepoConfig } from "../config/index.js";
 import type { RepoInfo } from "../repo/index.js";
 import type { ILogger } from "../shared/logger.js";
+import type { IGitHubHostPolicy } from "../shared/github-host-policy.js";
 import {
   GitOps,
   AuthenticatedGitOps,
@@ -13,12 +14,20 @@ import { AuthOptionsBuilder } from "./auth-options-builder.js";
 import { RepositorySession } from "./repository-session.js";
 import { CommitPushManager } from "./commit-push-manager.js";
 import { FileSyncOrchestrator } from "./file-sync-orchestrator.js";
+import { RenderWriter } from "./render-writer.js";
 import { PRMergeHandler } from "./pr-merge-handler.js";
 import { FileSyncStrategy } from "./file-sync-strategy.js";
 import { SyncWorkflow } from "./sync-workflow.js";
+import {
+  AiChangeDescriber,
+  createAiClient,
+  type FetchFn,
+  type IChangeDescriber,
+} from "../ai/index.js";
 import type {
   IFileWriter,
   IManifestManager,
+  IRenderWriter,
   IBranchManager,
   IAuthOptionsBuilder,
   IRepositorySession,
@@ -45,6 +54,7 @@ export class RepositoryProcessor implements IRepositoryProcessor {
     components?: {
       fileWriter?: IFileWriter;
       manifestManager?: IManifestManager;
+      renderWriter?: IRenderWriter;
       branchManager?: IBranchManager;
       authOptionsBuilder?: IAuthOptionsBuilder;
       repositorySession?: IRepositorySession;
@@ -52,8 +62,13 @@ export class RepositoryProcessor implements IRepositoryProcessor {
       fileSyncOrchestrator?: IFileSyncOrchestrator;
       prMergeHandler?: IPRMergeHandler;
       syncWorkflow?: ISyncWorkflow;
+      changeDescriber?: IChangeDescriber;
       tokenManager?: GitHubAppTokenManager | null;
       envToken?: string;
+      hostPolicy?: IGitHubHostPolicy;
+      /** Environment the AI client reads API keys from */
+      aiEnv?: Record<string, string | undefined>;
+      fetch?: FetchFn;
     }
   ) {
     const factory: GitOpsFactory =
@@ -78,7 +93,12 @@ export class RepositoryProcessor implements IRepositoryProcessor {
     const branchManager = components?.branchManager ?? new BranchManager(log);
     const authOptionsBuilder =
       components?.authOptionsBuilder ??
-      new AuthOptionsBuilder(tokenManager, log, components?.envToken);
+      new AuthOptionsBuilder(
+        tokenManager,
+        log,
+        components?.envToken,
+        components?.hostPolicy
+      );
     const repositorySession =
       components?.repositorySession ?? new RepositorySession(factory, log);
     const commitPushManager =
@@ -86,9 +106,27 @@ export class RepositoryProcessor implements IRepositoryProcessor {
     const prMergeHandler =
       components?.prMergeHandler ?? new PRMergeHandler(log);
 
+    const changeDescriber =
+      components?.changeDescriber ??
+      new AiChangeDescriber(
+        (opts, path) =>
+          createAiClient(
+            opts,
+            components?.aiEnv ?? {},
+            components?.fetch ?? globalThis.fetch,
+            path
+          ),
+        log
+      );
+
     this.fileSyncOrchestrator =
       components?.fileSyncOrchestrator ??
-      new FileSyncOrchestrator(fileWriter, manifestManager, log);
+      new FileSyncOrchestrator(
+        fileWriter,
+        manifestManager,
+        log,
+        components?.renderWriter ?? new RenderWriter()
+      );
 
     this.syncWorkflow =
       components?.syncWorkflow ??
@@ -98,6 +136,7 @@ export class RepositoryProcessor implements IRepositoryProcessor {
         branchManager,
         commitPushManager,
         prMergeHandler,
+        changeDescriber,
         log
       );
   }

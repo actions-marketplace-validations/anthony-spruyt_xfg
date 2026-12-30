@@ -65,29 +65,6 @@
     "settings": {
       "$ref": "#/definitions/rootSettings",
       "description": "Global repository settings including GitHub Rulesets. Can be overridden per-repo. Settings are merged: per-repo rulesets override root rulesets with same name."
-    },
-    "secrets": {
-      "type": "object",
-      "description": "Secrets config: map of secret names to SecretConfig. Use deleteOrphaned to remove secrets not in config.",
-      "properties": {
-        "deleteOrphaned": {
-          "type": "boolean",
-          "default": false,
-          "description": "Delete secrets from repos that are not defined in this config. Default: false"
-        }
-      },
-      "additionalProperties": {
-        "oneOf": [
-          {
-            "type": "boolean",
-            "const": false,
-            "description": "Set to false to disable this secret"
-          },
-          {
-            "$ref": "#/definitions/secretConfig"
-          }
-        ]
-      }
     }
   },
   "definitions": {
@@ -125,7 +102,7 @@
             "merge"
           ],
           "default": "replace",
-          "description": "Array merge strategy for this file. 'replace' replaces arrays, 'append' adds overlay after base, 'prepend' adds overlay before base, 'merge' deep-merges items matched by identity key (type, actor_id). Default: replace"
+          "description": "Array merge strategy for this file. 'replace' replaces arrays, 'append' adds overlay after base, 'prepend' adds overlay before base, 'merge' deep-merges items matched by identity key (type, actorId, actor_id). Default: replace"
         },
         "createOnly": {
           "type": "boolean",
@@ -146,7 +123,7 @@
               "description": "Multiple comment lines"
             }
           ],
-          "description": "YAML only. Comment line(s) added at the top of YAML files. Each line gets a '# ' prefix. Ignored for JSON and text files."
+          "description": "Comment line(s) added at the top of YAML files ('# ' prefix) and .json5 files ('// ' prefix). Ignored for .json and text files."
         },
         "schemaUrl": {
           "type": "string",
@@ -166,7 +143,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Custom template variables for this file. Accessible as ${xfg:varName} when template: true. Per-repo vars merge with (and override) these root-level vars."
+          "description": "Custom template variables for this file. Accessible as ${xfg:varName} when template: true. Root, group, conditional-group and per-repo vars merge per key, and later layers win."
         },
         "deleteOrphaned": {
           "type": "boolean",
@@ -263,6 +240,10 @@
       "type": "object",
       "description": "PR merge behavior options",
       "properties": {
+        "inherit": {
+          "type": "boolean",
+          "description": "Set to false to drop every inherited prOptions field (including ai), then apply this layer's own. Not valid at root level. Default: true"
+        },
         "merge": {
           "type": "string",
           "enum": [
@@ -291,20 +272,176 @@
         },
         "bypassReason": {
           "type": "string",
-          "description": "Reason for bypassing policies (Azure DevOps only, required when merge=force)"
+          "description": "Reason for bypassing policies (Azure DevOps only, used when merge=force). Default: Automated config sync via xfg"
         },
         "labels": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "minLength": 1
-          },
-          "description": "Labels to apply to created PRs/MRs. Labels must exist on the target repository."
+          "description": "Labels to apply to created PRs/MRs. Labels must exist on the target repository.",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/arrayMergeDirective"
+                },
+                {
+                  "properties": {
+                    "$values": {
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
         },
         "branch": {
           "type": "string",
           "minLength": 1,
           "description": "Branch name for sync PRs. Per-repo overrides group, group overrides global. CLI --branch flag overrides all."
+        },
+        "ai": {
+          "description": "AI-generated conventional commit messages and PR descriptions. true = Anthropic with defaults; false turns it off (e.g. per repo). Falls back to the default message on any AI error. Disabled by --no-ai.",
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "$ref": "#/definitions/aiOptions"
+            }
+          ]
+        }
+      }
+    },
+    "aiOptions": {
+      "type": "object",
+      "description": "AI provider settings for generated commit messages and PR descriptions",
+      "additionalProperties": false,
+      "properties": {
+        "inherit": {
+          "type": "boolean",
+          "description": "Set to false to drop every inherited ai field (fallback included), then apply this layer's own. Not valid at root level. Default: true"
+        },
+        "provider": {
+          "type": "string",
+          "enum": [
+            "anthropic",
+            "openai"
+          ],
+          "default": "anthropic",
+          "description": "'anthropic' uses the Claude Messages API. 'openai' uses any OpenAI-compatible Chat Completions API (OpenAI, Ollama, Azure OpenAI, LiteLLM). Default: anthropic"
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Model id. Default for anthropic: claude-haiku-4-5. Required for openai."
+        },
+        "baseUrl": {
+          "type": "string",
+          "minLength": 1,
+          "description": "API base URL, e.g. http://localhost:11434/v1 for Ollama. With openai, a baseUrl makes the API key optional."
+        },
+        "baseUrlEnv": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Name of the env var holding the API base URL, for when the URL must not be written in config. Mutually exclusive with baseUrl. If the env var is unset, empty or not an http(s) URL, this provider is skipped with a warning. Cannot name a credential xfg uses elsewhere such as GH_TOKEN."
+        },
+        "apiKeyEnv": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the env var holding the API key. Default: ANTHROPIC_API_KEY or OPENAI_API_KEY"
+        },
+        "headersEnv": {
+          "type": "object",
+          "description": "Extra HTTP headers sent with the AI request, as header name to env var name pairs. Values are never written in config. If an env var is unset or empty, this provider is skipped with a warning. Cannot name a credential xfg uses elsewhere such as GH_TOKEN, nor a header xfg sets itself.",
+          "propertyNames": {
+            "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          }
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Extra instructions appended to the built-in system prompt"
+        },
+        "maxDiffChars": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 20000,
+          "description": "Maximum diff characters sent to the provider, shared fairly across files. Default: 20000"
+        },
+        "fallback": {
+          "description": "Provider to try when this one fails for any reason. If it fails too, the default message is used.",
+          "$ref": "#/definitions/aiFallbackOptions"
+        }
+      }
+    },
+    "aiFallbackOptions": {
+      "type": "object",
+      "description": "Fallback AI provider, tried when the primary fails for any reason (missing key or header env var, network error, timeout, non-2xx status, invalid reply). prompt and maxDiffChars default to the primary's. One level only.",
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": [
+            "anthropic",
+            "openai"
+          ],
+          "default": "anthropic",
+          "description": "'anthropic' uses the Claude Messages API. 'openai' uses any OpenAI-compatible Chat Completions API (OpenAI, Ollama, Azure OpenAI, LiteLLM). Default: anthropic"
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Model id. Default for anthropic: claude-haiku-4-5. Required for openai."
+        },
+        "baseUrl": {
+          "type": "string",
+          "minLength": 1,
+          "description": "API base URL, e.g. http://localhost:11434/v1 for Ollama. With openai, a baseUrl makes the API key optional."
+        },
+        "baseUrlEnv": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
+          "description": "Name of the env var holding the API base URL, for when the URL must not be written in config. Mutually exclusive with baseUrl. If the env var is unset, empty or not an http(s) URL, this provider is skipped with a warning. Cannot name a credential xfg uses elsewhere such as GH_TOKEN."
+        },
+        "apiKeyEnv": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the env var holding the API key. Default: ANTHROPIC_API_KEY or OPENAI_API_KEY"
+        },
+        "headersEnv": {
+          "type": "object",
+          "description": "Extra HTTP headers sent with the AI request, as header name to env var name pairs. Values are never written in config. If an env var is unset or empty, this provider is skipped with a warning. Cannot name a credential xfg uses elsewhere such as GH_TOKEN, nor a header xfg sets itself.",
+          "propertyNames": {
+            "pattern": "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          }
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Extra instructions appended to the built-in system prompt"
+        },
+        "maxDiffChars": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 20000,
+          "description": "Maximum diff characters sent to the provider, shared fairly across files. Default: 20000"
         }
       }
     },
@@ -356,7 +493,7 @@
               "description": "Multiple comment lines"
             }
           ],
-          "description": "YAML only. Override the root-level header for this specific repo. Ignored for JSON and text files."
+          "description": "Override the root-level header for this specific repo. Applies to YAML and .json5 files, ignored for .json and text files."
         },
         "schemaUrl": {
           "type": "string",
@@ -375,7 +512,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Per-repo custom template variables. These merge with (and override) root-level vars for this file. Accessible as ${xfg:varName} when template: true."
+          "description": "Per-repo custom template variables. These merge per key with the root, group and conditional-group vars for this file and win over them. Accessible as ${xfg:varName} when template: true."
         },
         "deleteOrphaned": {
           "type": "boolean",
@@ -532,36 +669,176 @@
     },
     "codeScanningSettings": {
       "type": "object",
-      "description": "GitHub code scanning default setup configuration",
-      "required": ["state"],
+      "description": "GitHub code scanning default setup configuration. Fields merge with the inherited block; set inherit: false to drop what it would inherit, for example to go back to auto-detected languages.",
       "properties": {
+        "inherit": {
+          "type": "boolean",
+          "description": "Set to false to drop every inherited code scanning setting, then apply this layer's own. Not valid at root level. Default: true"
+        },
         "state": {
           "type": "string",
-          "enum": ["configured", "not-configured"],
-          "description": "Enable or disable code scanning default setup"
+          "enum": [
+            "configured",
+            "not-configured"
+          ],
+          "description": "Enable or disable code scanning default setup. Some layer must set it."
         },
         "querySuite": {
           "type": "string",
-          "enum": ["default", "extended"],
+          "enum": [
+            "default",
+            "extended"
+          ],
           "description": "Query suite to use: 'default' for standard queries, 'extended' for additional queries"
         },
         "languages": {
-          "type": "array",
-          "items": {
-            "type": "string",
-            "enum": [
-              "actions",
-              "c-cpp",
-              "csharp",
-              "go",
-              "java-kotlin",
-              "javascript-typescript",
-              "python",
-              "ruby",
-              "swift"
-            ]
-          },
-          "description": "Languages to analyze. If omitted, GitHub auto-detects languages in the repository."
+          "description": "Languages to analyze. If omitted, GitHub auto-detects languages in the repository. A layer that omits it inherits the parent's list; a plain list replaces it, and inherit: false goes back to auto-detect.",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "actions",
+                  "c-cpp",
+                  "csharp",
+                  "go",
+                  "java-kotlin",
+                  "javascript-typescript",
+                  "python",
+                  "ruby",
+                  "swift"
+                ]
+              }
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/arrayMergeDirective"
+                },
+                {
+                  "properties": {
+                    "$values": {
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "actions",
+                          "c-cpp",
+                          "csharp",
+                          "go",
+                          "java-kotlin",
+                          "javascript-typescript",
+                          "python",
+                          "ruby",
+                          "swift"
+                        ]
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "actionsSettings": {
+      "type": "object",
+      "description": "GitHub Actions settings for the repository (Settings > Actions). Each field maps to one field of the Actions REST API.",
+      "properties": {
+        "inherit": {
+          "type": "boolean",
+          "description": "Set to false to drop every inherited actions setting, then apply this layer's own. Not valid at root level. Default: true"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether GitHub Actions is enabled for the repository. Maps to enabled of PUT actions/permissions. With false, allowedActions, shaPinningRequired and the selected-actions fields are not allowed in the same layer."
+        },
+        "allowedActions": {
+          "type": "string",
+          "enum": [
+            "all",
+            "local_only",
+            "selected"
+          ],
+          "description": "Which actions and reusable workflows may run. Maps to allowed_actions of PUT actions/permissions. The selected-actions fields apply only when this is selected."
+        },
+        "shaPinningRequired": {
+          "type": "boolean",
+          "description": "Require actions to be referenced by full commit SHA. Maps to sha_pinning_required of PUT actions/permissions."
+        },
+        "githubOwnedAllowed": {
+          "type": "boolean",
+          "description": "Allow actions created by GitHub when allowedActions is selected. Maps to github_owned_allowed of PUT actions/permissions/selected-actions."
+        },
+        "verifiedAllowed": {
+          "type": "boolean",
+          "description": "Allow actions from Marketplace verified creators when allowedActions is selected. Maps to verified_allowed of PUT actions/permissions/selected-actions."
+        },
+        "patternsAllowed": {
+          "description": "Action patterns to allow when allowedActions is selected, such as docker/login-action@*. Maps to patterns_allowed of PUT actions/permissions/selected-actions. A pattern starting with ! blocks the action. Compared as a set. A plain list replaces the inherited patterns; use $arrayMerge to add to them.",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/arrayMergeDirective"
+                },
+                {
+                  "properties": {
+                    "$values": {
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "defaultWorkflowPermissions": {
+          "type": "string",
+          "enum": [
+            "read",
+            "write"
+          ],
+          "description": "Default permissions of the GITHUB_TOKEN in workflows. Maps to default_workflow_permissions of PUT actions/permissions/workflow."
+        },
+        "canApprovePullRequestReviews": {
+          "type": "boolean",
+          "description": "Let workflows create and approve pull requests. Maps to can_approve_pull_request_reviews of PUT actions/permissions/workflow, which covers creating pull requests as well as approving them."
+        },
+        "forkPrApprovalPolicy": {
+          "type": "string",
+          "enum": [
+            "first_time_contributors_new_to_github",
+            "first_time_contributors",
+            "all_external_contributors"
+          ],
+          "description": "Which contributors need approval before workflows run on their fork pull requests. Maps to approval_policy of PUT actions/permissions/fork-pr-contributor-approval."
+        },
+        "artifactAndLogRetentionDays": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Days to keep workflow artifacts and logs. Maps to days of PUT actions/permissions/artifact-and-log-retention. The upper bound depends on visibility and plan, and GitHub enforces it."
+        },
+        "cacheRetentionDays": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Days to keep unused Actions caches. Maps to max_cache_retention_days of PUT actions/cache/retention-limit. Needs a paid plan or a payment method on file."
+        },
+        "cacheSizeGb": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum Actions cache size in gigabytes. Maps to max_cache_size_gb of PUT actions/cache/storage-limit. Needs a paid plan or a payment method on file."
         }
       }
     },
@@ -615,6 +892,10 @@
           "$ref": "#/definitions/codeScanningSettings",
           "description": "GitHub code scanning default setup configuration."
         },
+        "actions": {
+          "$ref": "#/definitions/actionsSettings",
+          "description": "GitHub Actions settings (Settings > Actions)."
+        },
         "variables": {
           "type": "object",
           "description": "Map of GitHub Actions variable names to values. Set a variable to false to disable it. Use deleteOrphaned to remove variables not in config.",
@@ -639,10 +920,101 @@
             ]
           }
         },
+        "secrets": {
+          "type": "object",
+          "description": "Map of GitHub Actions secret names to SecretConfig. Set a secret to false to disable it. Use deleteOrphaned to remove secrets not in config. Only synced by 'xfg secrets sync', never by 'xfg sync'.",
+          "properties": {
+            "deleteOrphaned": {
+              "type": "boolean",
+              "default": false,
+              "description": "Delete secrets from repos that are not defined in this config. Independent from the settings-level deleteOrphaned flag. Default: false"
+            }
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "boolean",
+                "const": false,
+                "description": "Set to false to disable this secret"
+              },
+              {
+                "$ref": "#/definitions/secretConfig"
+              }
+            ]
+          }
+        },
+        "collaborators": {
+          "type": "object",
+          "description": "Direct collaborators for personal (user-owned) repos. Org repos are skipped with a warning.",
+          "properties": {
+            "users": {
+              "description": "GitHub usernames to add as direct collaborators. Personal (user-owned) repos only; org repos are skipped with a warning. Users get write access and must accept the invite. A plain list replaces the inherited users; use $arrayMerge to add to them. Repeated usernames are dropped, ignoring case.",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"
+                  }
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "deleteOrphaned": {
+              "type": "boolean",
+              "default": false,
+              "description": "Remove every direct collaborator and pending invite not in users (the repo owner is kept). Default: false"
+            }
+          },
+          "additionalProperties": false
+        },
+        "environments": {
+          "type": "object",
+          "description": "GitHub deployment environments keyed by name. Set an environment to false to disable it. Environments on GitHub that are not listed are kept unless deleteOrphaned is true. GitHub repos only; private repos need a paid plan.",
+          "propertyNames": {
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "properties": {
+            "deleteOrphaned": {
+              "type": "boolean",
+              "default": false,
+              "description": "Delete environments on GitHub that are not in this map, with their secrets and protection rules. Default: false"
+            }
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "boolean",
+                "const": false,
+                "description": "Set to false to disable this environment"
+              },
+              {
+                "$ref": "#/definitions/rootEnvironmentConfig"
+              }
+            ]
+          }
+        },
         "deleteOrphaned": {
           "type": "boolean",
           "default": false,
-          "description": "Track managed resources for orphan deletion. When true, if a ruleset or label is removed from the config, it will be deleted from the repo. Default: false"
+          "description": "When true, every ruleset and label in the repo that is not in the config is deleted, including ones created outside xfg. Default: false"
         }
       }
     },
@@ -720,6 +1092,19 @@
           ],
           "description": "GitHub code scanning default setup configuration. Set to false at per-repo level to opt out of inherited settings."
         },
+        "actions": {
+          "oneOf": [
+            {
+              "type": "boolean",
+              "const": false,
+              "description": "Set to false to opt out of inherited Actions settings"
+            },
+            {
+              "$ref": "#/definitions/actionsSettings"
+            }
+          ],
+          "description": "GitHub Actions settings (Settings > Actions). Set to false at per-repo level to opt out of inherited settings."
+        },
         "variables": {
           "type": "object",
           "description": "Map of GitHub Actions variable names to values. Set a variable to false to opt out. Set inherit: false to skip all inherited variables.",
@@ -748,10 +1133,112 @@
             ]
           }
         },
+        "secrets": {
+          "type": "object",
+          "description": "Map of GitHub Actions secret names to SecretConfig. Set a secret to false to opt out. Set inherit: false to skip all inherited secrets. Only synced by 'xfg secrets sync', never by 'xfg sync'.",
+          "properties": {
+            "inherit": {
+              "type": "boolean",
+              "description": "Set to false to skip all inherited secrets and an inherited deleteOrphaned. Default: true"
+            },
+            "deleteOrphaned": {
+              "type": "boolean",
+              "default": false,
+              "description": "Delete secrets from repos that are not defined in this config. Overrides an inherited secrets.deleteOrphaned. Default: false"
+            }
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "boolean",
+                "const": false,
+                "description": "Set to false to opt out of this inherited secret"
+              },
+              {
+                "$ref": "#/definitions/secretConfig"
+              }
+            ]
+          }
+        },
+        "collaborators": {
+          "type": "object",
+          "description": "Direct collaborators for personal (user-owned) repos. A plain users list replaces the inherited users; use $arrayMerge: append to add to them. Set inherit: false to drop inherited users.",
+          "properties": {
+            "inherit": {
+              "type": "boolean",
+              "description": "Set to false to drop inherited users and an inherited deleteOrphaned. Default: true"
+            },
+            "users": {
+              "description": "GitHub usernames to add as direct collaborators. Personal (user-owned) repos only; org repos are skipped with a warning. Users get write access and must accept the invite. A plain list replaces the inherited users; use $arrayMerge to add to them. Repeated usernames are dropped, ignoring case.",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"
+                  }
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "deleteOrphaned": {
+              "type": "boolean",
+              "default": false,
+              "description": "Remove every direct collaborator and pending invite not in users (the repo owner is kept). Overrides an inherited collaborators.deleteOrphaned. Default: false"
+            }
+          },
+          "additionalProperties": false
+        },
+        "environments": {
+          "type": "object",
+          "description": "GitHub deployment environments keyed by name, merged over inherited ones. Set an environment to false to opt out. Set inherit: false to skip all inherited environments. Environments on GitHub that are not listed are kept unless deleteOrphaned is true.",
+          "propertyNames": {
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "properties": {
+            "inherit": {
+              "type": "boolean",
+              "description": "Set to false to skip all inherited environments. Default: true"
+            },
+            "deleteOrphaned": {
+              "type": "boolean",
+              "description": "Delete environments on GitHub that are not in the merged map, with their secrets and protection rules. Overrides an inherited environments.deleteOrphaned; inherit: false drops it. Default: false"
+            }
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "boolean",
+                "const": false,
+                "description": "Set to false to opt out of this inherited environment"
+              },
+              {
+                "$ref": "#/definitions/environmentConfig"
+              }
+            ]
+          }
+        },
         "deleteOrphaned": {
           "type": "boolean",
           "default": false,
-          "description": "Track managed resources for orphan deletion. When true, if a ruleset or label is removed from the config, it will be deleted from the repo. Default: false"
+          "description": "When true, every ruleset and label in the repo that is not in the config is deleted, including ones created outside xfg. Default: false"
         }
       }
     },
@@ -759,6 +1246,10 @@
       "type": "object",
       "description": "GitHub repository settings for features, merge options, and security",
       "properties": {
+        "inherit": {
+          "type": "boolean",
+          "description": "Set to false to drop every inherited repo setting, then apply this layer's own. Not valid at root level. Default: true"
+        },
         "description": {
           "type": "string",
           "description": "Repository description. Used when creating new repositories via lifecycle management (upstream/source fields)."
@@ -890,58 +1381,30 @@
     },
     "arrayMergeDirective": {
       "type": "object",
-      "description": "Merge directive for arrays. Instead of replacing the base array, append, prepend, or deep-merge values with the inherited array.",
-      "required": ["$arrayMerge", "$values"],
+      "description": "Merge directive for any array in a layered settings block or in prOptions. A plain array replaces the inherited one; a directive appends to it, prepends to it, replaces it, or merges items into it. Repeated strings and numbers are dropped after the merge. deploymentBranchPolicy.custom takes append, prepend and replace, not merge.",
+      "required": [
+        "$arrayMerge",
+        "$values"
+      ],
       "properties": {
         "$arrayMerge": {
           "type": "string",
-          "enum": ["replace", "append", "prepend", "merge"],
-          "description": "How to merge with the base array: 'append' adds after, 'prepend' adds before, 'replace' replaces entirely, 'merge' deep-merges items matched by identity key (type, actor_id)"
+          "enum": [
+            "replace",
+            "append",
+            "prepend",
+            "merge"
+          ],
+          "description": "How to combine with the inherited array: 'append' adds after, 'prepend' adds before, 'replace' replaces entirely, 'merge' deep-merges items matched by $matchBy, or by an auto-detected identity key (type, actorId, actor_id)"
         },
         "$values": {
           "type": "array",
-          "items": { "type": "string" },
-          "description": "Values to merge with the base array"
-        }
-      },
-      "additionalProperties": false
-    },
-    "bypassActorsArrayMergeDirective": {
-      "type": "object",
-      "description": "Merge directive for bypassActors array",
-      "required": ["$arrayMerge", "$values"],
-      "properties": {
-        "$arrayMerge": {
+          "description": "Values to combine with the inherited array"
+        },
+        "$matchBy": {
           "type": "string",
-          "enum": ["replace", "append", "prepend", "merge"],
-          "description": "How to merge with the base array"
-        },
-        "$values": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/bypassActor"
-          },
-          "description": "Bypass actor values to merge"
-        }
-      },
-      "additionalProperties": false
-    },
-    "rulesArrayMergeDirective": {
-      "type": "object",
-      "description": "Merge directive for rules array",
-      "required": ["$arrayMerge", "$values"],
-      "properties": {
-        "$arrayMerge": {
-          "type": "string",
-          "enum": ["replace", "append", "prepend", "merge"],
-          "description": "How to merge with the base array"
-        },
-        "$values": {
-          "type": "array",
-          "items": {
-            "$ref": "#/definitions/rulesetRule"
-          },
-          "description": "Rule values to merge"
+          "minLength": 1,
+          "description": "Key to match items on with $arrayMerge 'merge'; every item in both arrays must have it, with unique values"
         }
       },
       "additionalProperties": false
@@ -950,6 +1413,10 @@
       "type": "object",
       "description": "GitHub Ruleset configuration",
       "properties": {
+        "inherit": {
+          "type": "boolean",
+          "description": "Set to false to drop this ruleset's inherited fields, then apply this layer's own. Not valid at root level. Default: true"
+        },
         "target": {
           "type": "string",
           "enum": [
@@ -970,16 +1437,29 @@
           "description": "Enforcement level: 'active' enforces rules, 'disabled' turns off rules, 'evaluate' evaluates rules without blocking (dry run). Default: active"
         },
         "bypassActors": {
+          "description": "Actors who can bypass this ruleset",
           "oneOf": [
             {
               "type": "array",
-              "description": "Actors who can bypass this ruleset",
               "items": {
                 "$ref": "#/definitions/bypassActor"
               }
             },
             {
-              "$ref": "#/definitions/bypassActorsArrayMergeDirective"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/arrayMergeDirective"
+                },
+                {
+                  "properties": {
+                    "$values": {
+                      "items": {
+                        "$ref": "#/definitions/bypassActor"
+                      }
+                    }
+                  }
+                }
+              ]
             }
           ]
         },
@@ -988,16 +1468,29 @@
           "description": "Conditions for when this ruleset applies (which branches/tags to target)"
         },
         "rules": {
+          "description": "Rules to enforce on matching refs",
           "oneOf": [
             {
               "type": "array",
-              "description": "Rules to enforce on matching refs",
               "items": {
                 "$ref": "#/definitions/rulesetRule"
               }
             },
             {
-              "$ref": "#/definitions/rulesArrayMergeDirective"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/arrayMergeDirective"
+                },
+                {
+                  "properties": {
+                    "$values": {
+                      "items": {
+                        "$ref": "#/definitions/rulesetRule"
+                      }
+                    }
+                  }
+                }
+              ]
             }
           ]
         }
@@ -1028,9 +1521,10 @@
           "type": "string",
           "enum": [
             "always",
-            "pull_request"
+            "pull_request",
+            "exempt"
           ],
-          "description": "When the actor can bypass: 'always' for all operations, 'pull_request' for PR operations only"
+          "description": "When the actor can bypass: 'always' for all operations, 'pull_request' for PR operations only, 'exempt' to skip rule evaluation entirely (no bypass audit entry is created)"
         }
       }
     },
@@ -1043,30 +1537,56 @@
           "description": "Ref name patterns to include/exclude",
           "properties": {
             "include": {
+              "description": "Patterns to include (e.g., 'refs/heads/main', 'refs/heads/release/*')",
               "oneOf": [
                 {
                   "type": "array",
                   "items": {
                     "type": "string"
-                  },
-                  "description": "Patterns to include (e.g., 'refs/heads/main', 'refs/heads/release/*')"
+                  }
                 },
                 {
-                  "$ref": "#/definitions/arrayMergeDirective"
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  ]
                 }
               ]
             },
             "exclude": {
+              "description": "Patterns to exclude from this ruleset",
               "oneOf": [
                 {
                   "type": "array",
                   "items": {
                     "type": "string"
-                  },
-                  "description": "Patterns to exclude from this ruleset"
+                  }
                 },
                 {
-                  "$ref": "#/definitions/arrayMergeDirective"
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  ]
                 }
               ]
             }
@@ -1165,23 +1685,68 @@
               "description": "Require all review threads to be resolved"
             },
             "allowedMergeMethods": {
-              "type": "array",
-              "items": {
-                "type": "string",
-                "enum": [
-                  "merge",
-                  "squash",
-                  "rebase"
-                ]
-              },
-              "description": "Allowed merge methods for PRs"
+              "description": "Allowed merge methods for PRs",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "merge",
+                      "squash",
+                      "rebase"
+                    ]
+                  }
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "type": "string",
+                            "enum": [
+                              "merge",
+                              "squash",
+                              "rebase"
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
             },
             "requiredReviewers": {
-              "type": "array",
-              "items": {
-                "$ref": "#/definitions/requiredReviewer"
-              },
-              "description": "Required reviewers for specific file patterns (beta feature)"
+              "description": "Required reviewers for specific file patterns (beta feature)",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/requiredReviewer"
+                  }
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "$ref": "#/definitions/requiredReviewer"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
             }
           }
         }
@@ -1197,11 +1762,31 @@
       ],
       "properties": {
         "filePatterns": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "File path patterns that require this reviewer"
+          "description": "File path patterns that require this reviewer",
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/arrayMergeDirective"
+                },
+                {
+                  "properties": {
+                    "$values": {
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
         },
         "minimumApprovals": {
           "type": "integer",
@@ -1249,26 +1834,49 @@
               "description": "Allow bypassing when creating refs (for initial setup)"
             },
             "requiredStatusChecks": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "required": [
-                  "context"
-                ],
-                "properties": {
-                  "context": {
-                    "type": "string",
-                    "description": "Name of the status check"
-                  },
-                  "integrationId": {
-                    "type": "integer",
-                    "description": "GitHub App integration ID (optional, for disambiguation)"
+              "description": "List of required status checks",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/statusCheck"
                   }
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "$ref": "#/definitions/statusCheck"
+                          }
+                        }
+                      }
+                    }
+                  ]
                 }
-              },
-              "description": "List of required status checks"
+              ]
             }
           }
+        }
+      }
+    },
+    "statusCheck": {
+      "type": "object",
+      "required": [
+        "context"
+      ],
+      "properties": {
+        "context": {
+          "type": "string",
+          "description": "Name of the status check"
+        },
+        "integrationId": {
+          "type": "integer",
+          "description": "GitHub App integration ID (optional, for disambiguation)"
         }
       }
     },
@@ -1367,11 +1975,31 @@
           "type": "object",
           "properties": {
             "requiredDeploymentEnvironments": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "description": "Environments that must have successful deployments"
+              "description": "Environments that must have successful deployments",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
             }
           }
         }
@@ -1391,45 +2019,68 @@
           "type": "object",
           "properties": {
             "codeScanningTools": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "required": [
-                  "tool",
-                  "alertsThreshold",
-                  "securityAlertsThreshold"
-                ],
-                "properties": {
-                  "tool": {
-                    "type": "string",
-                    "description": "Name of the code scanning tool (e.g., 'CodeQL')"
-                  },
-                  "alertsThreshold": {
-                    "type": "string",
-                    "enum": [
-                      "none",
-                      "errors",
-                      "errors_and_warnings",
-                      "all"
-                    ],
-                    "description": "Alert threshold for general code quality"
-                  },
-                  "securityAlertsThreshold": {
-                    "type": "string",
-                    "enum": [
-                      "none",
-                      "critical",
-                      "high_or_higher",
-                      "medium_or_higher",
-                      "all"
-                    ],
-                    "description": "Alert threshold for security issues"
+              "description": "Code scanning tool configurations",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/codeScanningTool"
                   }
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "$ref": "#/definitions/codeScanningTool"
+                          }
+                        }
+                      }
+                    }
+                  ]
                 }
-              },
-              "description": "Code scanning tool configurations"
+              ]
             }
           }
+        }
+      }
+    },
+    "codeScanningTool": {
+      "type": "object",
+      "required": [
+        "tool",
+        "alertsThreshold",
+        "securityAlertsThreshold"
+      ],
+      "properties": {
+        "tool": {
+          "type": "string",
+          "description": "Name of the code scanning tool (e.g., 'CodeQL')"
+        },
+        "alertsThreshold": {
+          "type": "string",
+          "enum": [
+            "none",
+            "errors",
+            "errors_and_warnings",
+            "all"
+          ],
+          "description": "Alert threshold for general code quality"
+        },
+        "securityAlertsThreshold": {
+          "type": "string",
+          "enum": [
+            "none",
+            "critical",
+            "high_or_higher",
+            "medium_or_higher",
+            "all"
+          ],
+          "description": "Alert threshold for security issues"
         }
       }
     },
@@ -1477,35 +2128,58 @@
               "description": "Allow bypassing when creating refs"
             },
             "workflows": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "required": [
-                  "path",
-                  "repositoryId"
-                ],
-                "properties": {
-                  "path": {
-                    "type": "string",
-                    "description": "Path to workflow file (e.g., '.github/workflows/ci.yml')"
-                  },
-                  "repositoryId": {
-                    "type": "integer",
-                    "description": "Repository ID where the workflow is defined"
-                  },
-                  "ref": {
-                    "type": "string",
-                    "description": "Git ref to use for the workflow (branch/tag)"
-                  },
-                  "sha": {
-                    "type": "string",
-                    "description": "Specific commit SHA for the workflow"
+              "description": "Required workflows",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/workflowConfig"
                   }
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "$ref": "#/definitions/workflowConfig"
+                          }
+                        }
+                      }
+                    }
+                  ]
                 }
-              },
-              "description": "Required workflows"
+              ]
             }
           }
+        }
+      }
+    },
+    "workflowConfig": {
+      "type": "object",
+      "required": [
+        "path",
+        "repositoryId"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path to workflow file (e.g., '.github/workflows/ci.yml')"
+        },
+        "repositoryId": {
+          "type": "integer",
+          "description": "Repository ID where the workflow is defined"
+        },
+        "ref": {
+          "type": "string",
+          "description": "Git ref to use for the workflow (branch/tag)"
+        },
+        "sha": {
+          "type": "string",
+          "description": "Specific commit SHA for the workflow"
         }
       }
     },
@@ -1575,11 +2249,31 @@
           "type": "object",
           "properties": {
             "restrictedFilePaths": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "description": "File paths that are restricted from changes"
+              "description": "File paths that are restricted from changes",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
             }
           }
         }
@@ -1599,11 +2293,31 @@
           "type": "object",
           "properties": {
             "restrictedFileExtensions": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "description": "File extensions that are restricted"
+              "description": "File extensions that are restricted",
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/arrayMergeDirective"
+                    },
+                    {
+                      "properties": {
+                        "$values": {
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
             }
           }
         }
@@ -1660,6 +2374,10 @@
         "color"
       ],
       "properties": {
+        "inherit": {
+          "type": "boolean",
+          "description": "Set to false to drop this label's inherited fields, then apply this layer's own. Not valid at root level. Default: true"
+        },
         "color": {
           "type": "string",
           "pattern": "^#?[0-9a-fA-F]{6}$",
@@ -1679,12 +2397,175 @@
     "secretConfig": {
       "type": "object",
       "description": "Secret configuration mapping to an environment variable source",
-      "required": ["env"],
+      "required": [
+        "env"
+      ],
       "properties": {
         "env": {
           "type": "string",
           "minLength": 1,
           "description": "Name of the environment variable containing the secret value"
+        }
+      },
+      "additionalProperties": false
+    },
+    "deploymentBranchPattern": {
+      "type": "object",
+      "description": "A branch or tag name pattern allowed to deploy",
+      "required": [
+        "type",
+        "name"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "branch",
+            "tag"
+          ],
+          "description": "Whether the pattern matches branches or tags"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "fnmatch-style name pattern, e.g. main, release/*, v*.*.*"
+        }
+      },
+      "additionalProperties": false
+    },
+    "deploymentBranchPolicy": {
+      "type": "object",
+      "description": "Which refs can deploy. Layers merge field by field, and the merged policy must have exactly one of protectedBranches: true or custom; to switch between them, set inherit: false in the layer that changes it. Omit the policy to let any branch deploy.",
+      "properties": {
+        "inherit": {
+          "type": "boolean",
+          "description": "Set to false to drop the inherited policy, then apply this layer's own. Not valid at root level. Default: true"
+        },
+        "protectedBranches": {
+          "type": "boolean",
+          "const": true,
+          "description": "Only branches with branch protection rules can deploy"
+        },
+        "custom": {
+          "description": "Only refs matching these patterns can deploy. A plain list replaces the inherited patterns; use $arrayMerge: append to add to them. A pattern is identified by type and name together, so $arrayMerge: merge is not accepted. Patterns on GitHub that are not listed here are left in place with a warning unless deleteOrphaned is true.",
+          "oneOf": [
+            {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/definitions/deploymentBranchPattern"
+              }
+            },
+            {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/arrayMergeDirective"
+                },
+                {
+                  "properties": {
+                    "$arrayMerge": {
+                      "enum": [
+                        "replace",
+                        "append",
+                        "prepend"
+                      ]
+                    },
+                    "$values": {
+                      "items": {
+                        "$ref": "#/definitions/deploymentBranchPattern"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        "deleteOrphaned": {
+          "type": "boolean",
+          "default": false,
+          "description": "Delete patterns on GitHub that are not in the merged custom list. Inherited like other fields; only valid with custom. Default: false"
+        }
+      },
+      "additionalProperties": false
+    },
+    "rootEnvironmentConfig": {
+      "type": "object",
+      "description": "A GitHub deployment environment",
+      "properties": {
+        "deploymentBranchPolicy": {
+          "$ref": "#/definitions/deploymentBranchPolicy",
+          "description": "Which refs can deploy. Omit to let any branch deploy."
+        },
+        "secrets": {
+          "type": "object",
+          "description": "Environment secrets keyed by name. Only synced by 'xfg secrets sync', never by 'xfg sync'. Set a secret to false to opt out.",
+          "properties": {
+            "deleteOrphaned": {
+              "type": "boolean",
+              "default": false,
+              "description": "Delete secrets in this environment that are not in this map. Innermost layer wins. Default: false"
+            }
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "boolean",
+                "const": false,
+                "description": "Set to false to opt out of this inherited secret"
+              },
+              {
+                "$ref": "#/definitions/secretConfig"
+              }
+            ]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "environmentConfig": {
+      "type": "object",
+      "description": "A GitHub deployment environment, merged over the inherited one",
+      "properties": {
+        "inherit": {
+          "type": "boolean",
+          "description": "Set to false to drop this environment's inherited policy and secrets, then apply this layer's own. Not valid at root level. Default: true"
+        },
+        "deploymentBranchPolicy": {
+          "oneOf": [
+            {
+              "type": "boolean",
+              "const": false,
+              "description": "Set to false to clear an inherited policy so any branch can deploy"
+            },
+            {
+              "$ref": "#/definitions/deploymentBranchPolicy"
+            }
+          ],
+          "description": "Which refs can deploy. Fields merge with the inherited policy; set inherit: false in it to drop the inherited fields, or false to clear the policy."
+        },
+        "secrets": {
+          "type": "object",
+          "description": "Environment secrets keyed by name. Only synced by 'xfg secrets sync', never by 'xfg sync'. Set a secret to false to opt out.",
+          "properties": {
+            "deleteOrphaned": {
+              "type": "boolean",
+              "default": false,
+              "description": "Delete secrets in this environment that are not in this map. Innermost layer wins. Default: false"
+            }
+          },
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "type": "boolean",
+                "const": false,
+                "description": "Set to false to opt out of this inherited secret"
+              },
+              {
+                "$ref": "#/definitions/secretConfig"
+              }
+            ]
+          }
         }
       },
       "additionalProperties": false

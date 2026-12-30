@@ -1,15 +1,16 @@
 import { test, describe } from "node:test";
 import { strict as assert } from "node:assert";
 import {
+  applyInherit,
+  createMergeContext,
   deepMerge,
   stripMergeDirectives,
   isTextContent,
   mergeTextContent,
   findMatchKey,
-  MATCH_KEY_CANDIDATES,
-  type ArrayMergeStrategy,
   type MergeContext,
 } from "../../../src/config/merge.js";
+import type { ArrayMergeStrategy } from "../../../src/config/array-directive.js";
 
 function createContext(
   defaultStrategy: ArrayMergeStrategy = "replace"
@@ -305,10 +306,28 @@ describe("findMatchKey", () => {
     assert.equal(findMatchKey(base, overlay), "actor_id");
   });
 
+  test("returns 'actorId' when all items have actorId field", () => {
+    const base = [{ actorId: 1 }, { actorId: 2 }];
+    const overlay = [{ actorId: 3 }];
+    assert.equal(findMatchKey(base, overlay), "actorId");
+  });
+
   test("prefers 'type' over 'actor_id' when both present", () => {
     const base = [{ type: "a", actor_id: 1 }];
     const overlay = [{ type: "b", actor_id: 2 }];
     assert.equal(findMatchKey(base, overlay), "type");
+  });
+
+  test("prefers 'type' over 'actorId' when both present", () => {
+    const base = [{ type: "a", actorId: 1 }];
+    const overlay = [{ type: "b", actorId: 2 }];
+    assert.equal(findMatchKey(base, overlay), "type");
+  });
+
+  test("prefers 'actorId' over 'actor_id' when both present", () => {
+    const base = [{ actorId: 1, actor_id: 1 }];
+    const overlay = [{ actorId: 2, actor_id: 2 }];
+    assert.equal(findMatchKey(base, overlay), "actorId");
   });
 
   test("returns undefined for primitive arrays", () => {
@@ -323,10 +342,6 @@ describe("findMatchKey", () => {
 
   test("returns undefined for empty arrays", () => {
     assert.equal(findMatchKey([], []), undefined);
-  });
-
-  test("exports MATCH_KEY_CANDIDATES", () => {
-    assert.deepEqual([...MATCH_KEY_CANDIDATES], ["type", "actor_id"]);
   });
 });
 
@@ -428,6 +443,32 @@ describe("$arrayMerge: merge strategy", () => {
       actors: [
         { actor_id: 1, bypass_mode: "pull_request" },
         { actor_id: 2, bypass_mode: "pull_request" },
+      ],
+    });
+  });
+
+  test("matches by actorId key", () => {
+    const base = {
+      actors: [
+        { actorId: 1, actorType: "Team", bypassMode: "always" },
+        { actorId: 2, actorType: "Team", bypassMode: "pull_request" },
+      ],
+    };
+    const overlay = {
+      actors: {
+        $arrayMerge: "merge",
+        $values: [
+          { actorId: 1, actorType: "Team", bypassMode: "pull_request" },
+          { actorId: 3, actorType: "Team", bypassMode: "always" },
+        ],
+      },
+    };
+    const result = deepMerge(base, overlay, createContext());
+    assert.deepEqual(result, {
+      actors: [
+        { actorId: 1, actorType: "Team", bypassMode: "pull_request" },
+        { actorId: 2, actorType: "Team", bypassMode: "pull_request" },
+        { actorId: 3, actorType: "Team", bypassMode: "always" },
       ],
     });
   });
@@ -545,6 +586,466 @@ describe("$arrayMerge: merge strategy", () => {
   });
 });
 
+describe("$matchBy directive", () => {
+  test("deep-merges items matched by the chosen key", () => {
+    const base = {
+      queue_rules: [
+        { name: "default", batch_size: 1 },
+        { name: "hotfix", batch_size: 5 },
+      ],
+    };
+    const overlay = {
+      queue_rules: {
+        $arrayMerge: "merge",
+        $matchBy: "name",
+        $values: [{ name: "hotfix", batch_size: 10 }],
+      },
+    };
+    const result = deepMerge(base, overlay, createContext());
+    assert.deepEqual(result, {
+      queue_rules: [
+        { name: "default", batch_size: 1 },
+        { name: "hotfix", batch_size: 10 },
+      ],
+    });
+  });
+
+  test("honors nested directives inside matched items", () => {
+    const base = {
+      queue_rules: [{ name: "default", merge_conditions: ["check-a"] }],
+    };
+    const overlay = {
+      queue_rules: {
+        $arrayMerge: "merge",
+        $matchBy: "name",
+        $values: [
+          {
+            name: "default",
+            merge_conditions: { $arrayMerge: "append", $values: ["check-b"] },
+          },
+        ],
+      },
+    };
+    const result = deepMerge(base, overlay, createContext());
+    assert.deepEqual(result, {
+      queue_rules: [
+        { name: "default", merge_conditions: ["check-a", "check-b"] },
+      ],
+    });
+  });
+
+  test("appends overlay items with no match", () => {
+    const base = { queue_rules: [{ name: "default", batch_size: 1 }] };
+    const overlay = {
+      queue_rules: {
+        $arrayMerge: "merge",
+        $matchBy: "name",
+        $values: [{ name: "lowprio", batch_size: 20 }],
+      },
+    };
+    const result = deepMerge(base, overlay, createContext());
+    assert.deepEqual(result, {
+      queue_rules: [
+        { name: "default", batch_size: 1 },
+        { name: "lowprio", batch_size: 20 },
+      ],
+    });
+  });
+
+  test("matches by the chosen key even when an auto-detect key is present", () => {
+    const base = {
+      steps: [
+        { type: "run", name: "build", cmd: "make" },
+        { type: "run", name: "test", cmd: "make test" },
+      ],
+    };
+    const overlay = {
+      steps: {
+        $arrayMerge: "merge",
+        $matchBy: "name",
+        $values: [{ type: "run", name: "test", cmd: "npm test" }],
+      },
+    };
+    const result = deepMerge(base, overlay, createContext());
+    assert.deepEqual(result, {
+      steps: [
+        { type: "run", name: "build", cmd: "make" },
+        { type: "run", name: "test", cmd: "npm test" },
+      ],
+    });
+  });
+
+  test("does not match by name without $matchBy", () => {
+    const base = { queue_rules: [{ name: "default", batch_size: 1 }] };
+    const overlay = {
+      queue_rules: {
+        $arrayMerge: "merge",
+        $values: [{ name: "default", batch_size: 10 }],
+      },
+    };
+    const result = deepMerge(base, overlay, createContext());
+    assert.deepEqual(result, {
+      queue_rules: [
+        { name: "default", batch_size: 1 },
+        { name: "default", batch_size: 10 },
+      ],
+    });
+  });
+
+  test("strips $matchBy from merged output", () => {
+    const base = { list: [{ name: "a", nested: { x: 1 } }] };
+    const overlay = {
+      list: {
+        $arrayMerge: "merge",
+        $matchBy: "name",
+        $values: [{ name: "a", nested: { y: 2 } }],
+      },
+    };
+    const result = deepMerge(base, overlay, createContext());
+    assert.deepEqual(result, { list: [{ name: "a", nested: { x: 1, y: 2 } }] });
+    assert.ok(!JSON.stringify(result).includes("$matchBy"));
+  });
+
+  describe("errors", () => {
+    const queueRules = (values: unknown[], strategy = "merge") => ({
+      queue_rules: { $arrayMerge: strategy, $matchBy: "name", $values: values },
+    });
+
+    for (const strategy of ["append", "prepend", "replace"]) {
+      test(`rejects $matchBy with $arrayMerge: ${strategy}`, () => {
+        assert.throws(
+          () =>
+            deepMerge(
+              { queue_rules: [{ name: "a" }] },
+              queueRules([{ name: "a" }], strategy),
+              createContext()
+            ),
+          {
+            name: "ValidationError",
+            message: `queue_rules: $matchBy requires $arrayMerge: merge, got '${strategy}'`,
+          }
+        );
+      });
+    }
+
+    test("rejects $matchBy without merge even when there is no base array", () => {
+      assert.throws(
+        () =>
+          deepMerge({}, queueRules([{ name: "a" }], "append"), createContext()),
+        {
+          name: "ValidationError",
+          message:
+            "queue_rules: $matchBy requires $arrayMerge: merge, got 'append'",
+        }
+      );
+    });
+
+    test("rejects $matchBy without $arrayMerge", () => {
+      assert.throws(
+        () =>
+          deepMerge(
+            { queue_rules: [{ name: "a" }] },
+            { queue_rules: { $matchBy: "name", $values: [{ name: "a" }] } },
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message:
+            "queue_rules: $matchBy requires $arrayMerge: merge, got none",
+        }
+      );
+    });
+
+    test("shows a non-string $arrayMerge as JSON in the error", () => {
+      assert.throws(
+        () =>
+          deepMerge(
+            { queue_rules: [{ name: "a" }] },
+            {
+              queue_rules: {
+                $arrayMerge: { mode: "merge" },
+                $matchBy: "name",
+                $values: [{ name: "a" }],
+              },
+            },
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message:
+            'queue_rules: $matchBy requires $arrayMerge: merge, got {"mode":"merge"}',
+        }
+      );
+    });
+
+    test("rejects a $matchBy that is not a non-empty string", () => {
+      for (const matchBy of ["", 42, null]) {
+        assert.throws(
+          () =>
+            deepMerge(
+              { list: [{ name: "a" }] },
+              {
+                list: { $arrayMerge: "merge", $matchBy: matchBy, $values: [] },
+              },
+              createContext()
+            ),
+          {
+            name: "ValidationError",
+            message: "list: $matchBy must be a non-empty string",
+          }
+        );
+      }
+    });
+
+    test("rejects a base item missing the key", () => {
+      assert.throws(
+        () =>
+          deepMerge(
+            { queue_rules: [{ name: "a" }, { batch_size: 2 }] },
+            queueRules([{ name: "a" }]),
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message: "queue_rules: base item 1 has no $matchBy key 'name'",
+        }
+      );
+    });
+
+    test("rejects an overlay item missing the key, including non-objects", () => {
+      for (const item of [{ batch_size: 2 }, "name"]) {
+        assert.throws(
+          () =>
+            deepMerge(
+              { queue_rules: [{ name: "a" }] },
+              queueRules([{ name: "a" }, item]),
+              createContext()
+            ),
+          {
+            name: "ValidationError",
+            message: "queue_rules: overlay item 1 has no $matchBy key 'name'",
+          }
+        );
+      }
+    });
+
+    test("rejects duplicate key values in the base array", () => {
+      assert.throws(
+        () =>
+          deepMerge(
+            { queue_rules: [{ name: "a" }, { name: "a" }] },
+            queueRules([{ name: "a" }]),
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message: "queue_rules: base items 0 and 1 share $matchBy name 'a'",
+        }
+      );
+    });
+
+    test("rejects duplicate key values in the overlay array", () => {
+      assert.throws(
+        () =>
+          deepMerge(
+            { queue_rules: [{ name: "a" }] },
+            queueRules([{ name: "b" }, { name: "c" }, { name: "b" }]),
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message: "queue_rules: overlay items 0 and 2 share $matchBy name 'b'",
+        }
+      );
+    });
+
+    test("rejects a key the items only inherit", () => {
+      assert.throws(
+        () =>
+          deepMerge(
+            { list: [{ a: 1 }] },
+            {
+              list: {
+                $arrayMerge: "merge",
+                $matchBy: "toString",
+                $values: [{ a: 2 }],
+              },
+            },
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message: "list: overlay item 0 has no $matchBy key 'toString'",
+        }
+      );
+    });
+
+    test("rejects object and array key values", () => {
+      assert.throws(
+        () =>
+          deepMerge(
+            { queue_rules: [{ name: { x: 1 }, v: 1 }] },
+            queueRules([{ name: { x: 1 }, v: 2 }]),
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message:
+            "queue_rules: overlay item 0 $matchBy name must be a string, number, boolean or null",
+        }
+      );
+      assert.throws(
+        () =>
+          deepMerge(
+            { queue_rules: [{ name: ["a"] }] },
+            queueRules([{ name: "a" }]),
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message:
+            "queue_rules: base item 0 $matchBy name must be a string, number, boolean or null",
+        }
+      );
+    });
+
+    test("matches number, boolean and null key values", () => {
+      const result = deepMerge(
+        { list: [{ id: 1 }, { id: true }, { id: null }] },
+        {
+          list: {
+            $arrayMerge: "merge",
+            $matchBy: "id",
+            $values: [
+              { id: null, v: "n" },
+              { id: 1, v: "1" },
+              { id: true, v: "t" },
+            ],
+          },
+        },
+        createContext()
+      );
+      assert.deepEqual(result.list, [
+        { id: 1, v: "1" },
+        { id: true, v: "t" },
+        { id: null, v: "n" },
+      ]);
+    });
+
+    test("validates the $matchBy of a base directive left unresolved", () => {
+      assert.throws(
+        () =>
+          deepMerge(
+            queueRules([{ name: "a" }], "append"),
+            {
+              queue_rules: { $arrayMerge: "append", $values: [{ name: "b" }] },
+            },
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message:
+            "queue_rules: $matchBy requires $arrayMerge: merge, got 'append'",
+        }
+      );
+      assert.throws(
+        () =>
+          deepMerge(
+            queueRules([{ name: "a" }, { name: "a" }]),
+            {
+              queue_rules: { $arrayMerge: "append", $values: [{ name: "b" }] },
+            },
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message: "queue_rules: base items 0 and 1 share $matchBy name 'a'",
+        }
+      );
+    });
+
+    test("rejects a base $matchBy without $arrayMerge under a plain array", () => {
+      assert.throws(
+        () =>
+          deepMerge(
+            { queue_rules: { $matchBy: "name", $values: [{ name: "a" }] } },
+            { queue_rules: [{ name: "b" }] },
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message:
+            "queue_rules: $matchBy requires $arrayMerge: merge, got none",
+        }
+      );
+    });
+
+    test("validates the overlay array when there is no base array", () => {
+      assert.throws(
+        () =>
+          deepMerge(
+            {},
+            queueRules([{ name: "a" }, { name: "a" }]),
+            createContext()
+          ),
+        {
+          name: "ValidationError",
+          message: "queue_rules: overlay items 0 and 1 share $matchBy name 'a'",
+        }
+      );
+    });
+
+    test("names the nested path, through objects and matched items", () => {
+      const base = {
+        pull_request_rules: [
+          { name: "x", actions: { queue: { rules: [{ name: "a" }] } } },
+        ],
+      };
+      const overlay = {
+        pull_request_rules: {
+          $arrayMerge: "merge",
+          $matchBy: "name",
+          $values: [
+            {
+              name: "x",
+              actions: {
+                queue: {
+                  rules: {
+                    $arrayMerge: "merge",
+                    $matchBy: "name",
+                    $values: [{ id: 1 }],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      };
+      assert.throws(() => deepMerge(base, overlay, createContext()), {
+        name: "ValidationError",
+        message:
+          "pull_request_rules[0].actions.queue.rules: overlay item 0 has no $matchBy key 'name'",
+      });
+    });
+
+    test("prefixes errors with the context location", () => {
+      assert.throws(
+        () =>
+          deepMerge(
+            { queue_rules: [{ name: "a" }] },
+            queueRules([{ name: "a" }], "append"),
+            createMergeContext("replace", ".mergify.yml")
+          ),
+        {
+          name: "ValidationError",
+          message:
+            ".mergify.yml: queue_rules: $matchBy requires $arrayMerge: merge, got 'append'",
+        }
+      );
+    });
+  });
+});
+
 describe("stripMergeDirectives", () => {
   test("removes $arrayMerge keys", () => {
     const obj = { $arrayMerge: "append", key: "value" };
@@ -632,14 +1133,6 @@ describe("stripMergeDirectives", () => {
     assert.deepEqual(result, {});
   });
 
-  test("handles objects with only directives", () => {
-    // Top-level directive keys ($arrayMerge, $values) are stripped individually,
-    // leaving {}. Nested directive objects are resolved to their $values array instead.
-    const obj = { $arrayMerge: "append", $values: [1, 2] };
-    const result = stripMergeDirectives(obj);
-    assert.deepEqual(result, {});
-  });
-
   test("resolves unmerged $arrayMerge directive to its $values array", () => {
     const obj = {
       name: "test",
@@ -677,6 +1170,290 @@ describe("stripMergeDirectives", () => {
     const result = stripMergeDirectives(obj);
     assert.deepEqual(result, {
       outer: { inner: ["a", "b"], keep: "yes" },
+    });
+  });
+
+  test("resolves an unmerged $matchBy directive to its $values array", () => {
+    const obj = {
+      queue_rules: {
+        $arrayMerge: "merge",
+        $matchBy: "name",
+        $values: [{ name: "default" }, { name: "hotfix" }],
+      },
+    };
+    const result = stripMergeDirectives(obj);
+    assert.deepEqual(result, {
+      queue_rules: [{ name: "default" }, { name: "hotfix" }],
+    });
+  });
+
+  test("rejects an unmerged $matchBy directive without merge, naming its path", () => {
+    const obj = {
+      outer: {
+        queue_rules: {
+          $arrayMerge: "append",
+          $matchBy: "name",
+          $values: [{ name: "default" }],
+        },
+      },
+    };
+    assert.throws(() => stripMergeDirectives(obj, ".mergify.yml"), {
+      name: "ValidationError",
+      message:
+        ".mergify.yml: outer.queue_rules: $matchBy requires $arrayMerge: merge, got 'append'",
+    });
+  });
+
+  test("rejects an unmerged $matchBy directive without $arrayMerge", () => {
+    const obj = {
+      outer: {
+        queue_rules: { $matchBy: "name", $values: [{ name: "default" }] },
+      },
+    };
+    assert.throws(() => stripMergeDirectives(obj, ".mergify.yml"), {
+      name: "ValidationError",
+      message:
+        ".mergify.yml: outer.queue_rules: $matchBy requires $arrayMerge: merge, got none",
+    });
+  });
+
+  test("rejects an invalid $matchBy on an object that is not a directive", () => {
+    const obj = { k: { $matchBy: "", $arrayMerge: "merge", other: 1 } };
+    assert.throws(() => stripMergeDirectives(obj), {
+      name: "ValidationError",
+      message: "k: $matchBy must be a non-empty string",
+    });
+  });
+
+  test("rejects duplicate values in an unmerged $matchBy directive", () => {
+    const obj = {
+      list: [
+        {
+          queue_rules: {
+            $arrayMerge: "merge",
+            $matchBy: "name",
+            $values: [{ name: "a" }, { name: "a" }],
+          },
+        },
+      ],
+    };
+    assert.throws(() => stripMergeDirectives(obj), {
+      name: "ValidationError",
+      message:
+        "list[0].queue_rules: $values items 0 and 1 share $matchBy name 'a'",
+    });
+  });
+
+  test("names $values items that lack the $matchBy key in an unmerged directive", () => {
+    const obj = {
+      queue_rules: {
+        $arrayMerge: "merge",
+        $matchBy: "name",
+        $values: [{ name: "a" }, { other: "b" }],
+      },
+    };
+    assert.throws(() => stripMergeDirectives(obj), {
+      name: "ValidationError",
+      message: "queue_rules: $values item 1 has no $matchBy key 'name'",
+    });
+  });
+});
+
+describe("directives without an array of $values", () => {
+  const error = (path: string, got: string) => ({
+    name: "ValidationError",
+    message: `${path}: $values must be an array, got ${got}`,
+  });
+
+  test("rejects an unmerged directive with no $values", () => {
+    assert.throws(
+      () =>
+        stripMergeDirectives({
+          queue_rules: { $arrayMerge: "merge", $matchBy: "name" },
+        }),
+      error("queue_rules", "none")
+    );
+  });
+
+  test("rejects an unmerged directive with non-array $values", () => {
+    assert.throws(
+      () =>
+        stripMergeDirectives({ list: { $arrayMerge: "append", $values: "a" } }),
+      error("list", "'a'")
+    );
+  });
+
+  test("rejects an overlay directive with no $values over a base array", () => {
+    assert.throws(
+      () =>
+        deepMerge(
+          { list: ["a"] },
+          { list: { $arrayMerge: "append" } },
+          createContext()
+        ),
+      error("list", "none")
+    );
+  });
+
+  test("rejects an overlay directive with non-array $values over a base object", () => {
+    assert.throws(
+      () =>
+        deepMerge(
+          { list: { x: 1 } },
+          { list: { $arrayMerge: "append", $values: { y: 2 } } },
+          createContext()
+        ),
+      error("list", '{"y":2}')
+    );
+  });
+
+  test("rejects a base directive with no $values under a plain array", () => {
+    assert.throws(
+      () =>
+        deepMerge(
+          { list: { $arrayMerge: "append" } },
+          { list: ["b"] },
+          createContext()
+        ),
+      error("list", "none")
+    );
+  });
+});
+
+describe("directives without a valid $arrayMerge", () => {
+  const error = (got: string) => ({
+    name: "ValidationError",
+    message: `list: $arrayMerge must be one of replace, append, prepend, merge, got ${got}`,
+  });
+
+  test("rejects an unmerged directive with an unknown strategy", () => {
+    assert.throws(
+      () =>
+        stripMergeDirectives({
+          list: { $arrayMerge: "apend", $values: ["a"] },
+        }),
+      error("'apend'")
+    );
+  });
+
+  test("rejects an unmerged directive with no $arrayMerge", () => {
+    assert.throws(
+      () => stripMergeDirectives({ list: { $values: ["a"] } }),
+      error("none")
+    );
+  });
+
+  test("rejects an overlay directive with an unknown strategy over a base array", () => {
+    assert.throws(
+      () =>
+        deepMerge(
+          { list: ["a"] },
+          { list: { $arrayMerge: "apend", $values: ["b"] } },
+          createContext()
+        ),
+      error("'apend'")
+    );
+  });
+
+  test("rejects an overlay directive with no $arrayMerge over a base object", () => {
+    assert.throws(
+      () =>
+        deepMerge(
+          { list: { x: 1 } },
+          { list: { $values: ["b"] } },
+          createContext()
+        ),
+      error("none")
+    );
+  });
+
+  test("keeps the other keys of an object that also has directive keys", () => {
+    assert.deepEqual(
+      stripMergeDirectives({ k: { $arrayMerge: "apend", other: 1 } }),
+      { k: { other: 1 } }
+    );
+  });
+});
+
+describe("directive-only objects in array items and at the root", () => {
+  const itemError = (path: string) => ({
+    name: "ValidationError",
+    message: `${path}: a directive must be the value of a key whose base is an array, not an array item`,
+  });
+  const rootError = (location?: string) => ({
+    name: "ValidationError",
+    message: `${location ? `${location}: ` : ""}a directive must be the value of a key whose base is an array, not the content root`,
+  });
+  const valid = { $arrayMerge: "append", $values: ["a"] };
+
+  test("rejects a valid directive-only array item", () => {
+    assert.throws(
+      () => stripMergeDirectives({ list: ["a", { ...valid }] }, ".mergify.yml"),
+      itemError(".mergify.yml: list[1]")
+    );
+  });
+
+  test("rejects an invalid directive-only array item", () => {
+    assert.throws(
+      () => stripMergeDirectives({ list: [{ $arrayMerge: "bogus" }] }),
+      itemError("list[0]")
+    );
+    assert.throws(
+      () =>
+        stripMergeDirectives({
+          list: [{ $arrayMerge: "append", $values: "a" }],
+        }),
+      itemError("list[0]")
+    );
+  });
+
+  test("rejects a directive-only array item inside resolved $values", () => {
+    assert.throws(
+      () =>
+        stripMergeDirectives({
+          list: { $arrayMerge: "append", $values: [{ ...valid }] },
+        }),
+      itemError("list[0]")
+    );
+  });
+
+  test("rejects a valid directive-only root", () => {
+    assert.throws(
+      () => stripMergeDirectives({ ...valid }, ".mergify.yml"),
+      rootError(".mergify.yml")
+    );
+  });
+
+  test("rejects an invalid directive-only root", () => {
+    assert.throws(
+      () => stripMergeDirectives({ $arrayMerge: "bogus" }),
+      rootError()
+    );
+  });
+
+  test("rejects a directive-only root on either side of a merge", () => {
+    const ctx = createMergeContext("replace", ".mergify.yml");
+    assert.throws(
+      () => deepMerge({ a: 1 }, { ...valid }, ctx),
+      rootError(".mergify.yml")
+    );
+    assert.throws(
+      () => deepMerge({ ...valid }, { a: 1 }, ctx),
+      rootError(".mergify.yml")
+    );
+    assert.throws(
+      () => deepMerge({ a: 1 }, { $arrayMerge: "append" }, createContext()),
+      rootError()
+    );
+  });
+
+  test("keeps the other keys of array items and roots that also have directive keys", () => {
+    assert.deepEqual(
+      stripMergeDirectives({ list: [{ $arrayMerge: "bogus", foo: 1 }] }),
+      { list: [{ foo: 1 }] }
+    );
+    assert.deepEqual(stripMergeDirectives({ $arrayMerge: "bogus", foo: 1 }), {
+      foo: 1,
     });
   });
 });
@@ -824,5 +1601,50 @@ describe("mergeTextContent", () => {
       const result = mergeTextContent(["base"], "overlay", "merge");
       assert.equal(result, "overlay");
     });
+  });
+});
+
+describe("applyInherit", () => {
+  test("keeps the base when the overlay does not opt out", () => {
+    assert.deepStrictEqual(applyInherit({ a: 1 }, { b: 2 }), {
+      base: { a: 1 },
+      overlay: { b: 2 },
+    });
+  });
+
+  test("empties the base when the overlay has inherit: false", () => {
+    assert.deepStrictEqual(applyInherit({ a: 1 }, { inherit: false, b: 2 }), {
+      base: {},
+      overlay: { b: 2 },
+    });
+  });
+
+  test("removes inherit: true from the overlay and keeps the base", () => {
+    assert.deepStrictEqual(applyInherit({ a: 1 }, { inherit: true, b: 2 }), {
+      base: { a: 1 },
+      overlay: { b: 2 },
+    });
+  });
+
+  test("treats a missing base as empty", () => {
+    assert.deepStrictEqual(applyInherit(undefined, { b: 2 }), {
+      base: {},
+      overlay: { b: 2 },
+    });
+  });
+
+  test("treats a false base as empty", () => {
+    assert.deepStrictEqual(applyInherit(false, { b: 2 }), {
+      base: {},
+      overlay: { b: 2 },
+    });
+  });
+
+  test("does not change its inputs", () => {
+    const base = { a: 1 };
+    const overlay = { inherit: false, b: 2 };
+    applyInherit(base, overlay);
+    assert.deepStrictEqual(base, { a: 1 });
+    assert.deepStrictEqual(overlay, { inherit: false, b: 2 });
   });
 });

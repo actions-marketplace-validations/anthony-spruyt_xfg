@@ -65,7 +65,7 @@ labels:
     new_name: new-label-name
 ```
 
-After renaming, update your config to use the new name for subsequent runs:
+Once the rename has run, replace the entry with the new name:
 
 ```yaml
 labels:
@@ -73,9 +73,15 @@ labels:
     color: d73a4a
 ```
 
+Syncs that run before you do are safe. When the old label does not exist and `new-label-name` does, xfg treats the rename as done: the label is unchanged, or updated if its color or description differ from the entry, and it is never deleted as an orphan. If neither label exists, xfg creates `new-label-name`.
+
+If both labels exist, xfg stops with a rename collision error and changes nothing, even when `deleteOrphaned` would delete `new-label-name`. Delete or rename the existing `new-label-name` yourself first.
+
+When a `new_name` target is also the key of another entry with its own `new_name` (`a` to `b` plus `b` to `c`, or `x` to `old` while `old` still has `new_name`), the labels step fails for each repo with a `Rename chain` error and changes nothing. Run such renames in separate syncs, replacing each entry with its new name once it has been applied.
+
 ## Deleting Orphaned Labels
 
-When `deleteOrphaned: true` is set, labels that were previously managed by xfg but are no longer in the config will be deleted:
+When `deleteOrphaned: true` is set, every label in the repository that is not in the config is deleted, including labels created manually or by other tools. Labels named by a `new_name` whose source label is already renamed count as in the config:
 
 ```yaml
 settings:
@@ -86,7 +92,7 @@ settings:
 ```
 
 !!! warning
-    `deleteOrphaned` only deletes labels that xfg previously managed (tracked in the manifest). It will not delete labels that were created manually or by other tools.
+    Orphan detection compares the repository's labels with the config, not with a manifest of labels xfg created. List every label you want to keep, or leave `deleteOrphaned` unset. Use `--no-delete` to skip deletions for a run.
 
 ## Inheritance
 
@@ -95,6 +101,7 @@ Labels from [conditional groups](groups.md#conditional-groups) merge after expli
 Labels support the same inheritance pattern as rulesets. Root-level labels are inherited by all repos:
 
 ```yaml
+id: labels
 settings:
   labels:
     bug:
@@ -127,6 +134,27 @@ repos:
       labels:
         enhancement: false       # Opt out of a single root label
 ```
+
+Inside one label, `inherit: false` drops only that label's inherited fields, so the repo's label starts fresh and the other inherited labels stay:
+
+```yaml
+id: labels
+settings:
+  labels:
+    bug:
+      color: d73a4a
+      description: "Something isn't working"
+
+repos:
+  - git: git@github.com:your-org/repo-e.git
+    settings:
+      labels:
+        bug:
+          inherit: false         # drop the inherited description
+          color: ff0000
+```
+
+With `inherit: false` in the `labels` map, a label that has the same name as an inherited one is not merged with it. It replaces it, so restate it in full. To keep the other inherited labels, drop the map-level `inherit: false` and opt out of the ones you do not want with `name: false`. `inherit` is not allowed on a root-level label.
 
 ## How It Works
 

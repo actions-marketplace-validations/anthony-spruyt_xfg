@@ -1,10 +1,10 @@
 # CLI Options Reference
 
-xfg uses a `sync` command to handle file synchronization, repository settings, rulesets, labels, and variables. A separate `secrets sync` command handles secret management.
+xfg uses a `sync` command to handle file synchronization, repository settings, rulesets, labels, code scanning, Actions settings, variables, collaborators, and environments. A separate `secrets sync` command handles secret management.
 
 ## Sync Command
 
-Sync configuration files, repository settings, rulesets, labels, and variables across repositories.
+Sync configuration files, repository settings, rulesets, labels, code scanning, Actions settings, variables, collaborators, and environments across repositories.
 
 ```bash
 xfg sync --config <path> [options]
@@ -12,20 +12,26 @@ xfg sync --config <path> [options]
 
 ### Options
 
-| Option             | Alias | Description                                                               | Default                                        |
-| ------------------ | ----- | ------------------------------------------------------------------------- | ---------------------------------------------- |
-| `--config`         | `-c`  | Path to YAML config file                                                  | **Required**                                   |
-| `--dry-run`        | `-d`  | Show what would be done without making changes                            | `false`                                        |
-| `--work-dir`       | `-w`  | Temporary directory for cloning                                           | `./tmp`                                        |
-| `--retries`        | `-r`  | Number of retries for network operations                                  | `3`                                            |
-| `--branch`         | `-b`  | Override branch name                                                      | `chore/sync-{filename}` or `chore/sync-config` |
-| `--merge`          | `-m`  | PR merge mode: `manual`, `auto`, `force`, `direct`                        | `auto`                                         |
-| `--merge-strategy` |       | Merge strategy: `merge`, `squash`, `rebase`                               | `squash`                                       |
-| `--delete-branch`  |       | Delete source branch after merge                                          | `true`                                         |
-| `--no-delete`      |       | Skip deletion of orphaned files, rulesets, labels, variables, and secrets | `false`                                        |
+<!-- xfg:generated cli:sync -->
+
+| Option             | Alias | Description                                                                                                                                             | Default      |
+| ------------------ | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------ |
+| `--config`         | `-c`  | Path to YAML config file                                                                                                                                | **Required** |
+| `--branch`         | `-b`  | Override the branch name (default: chore/sync-{filename} or chore/sync-config)                                                                          | -            |
+| `--merge`          | `-m`  | PR merge mode: manual, auto (default, merge when checks pass), force (bypass requirements), direct (push to default branch, no PR)                      | -            |
+| `--merge-strategy` |       | Merge strategy: merge, squash (default), rebase                                                                                                         | -            |
+| `--delete-branch`  |       | Delete source branch after merge                                                                                                                        | `false`      |
+| `--no-ai`          |       | Disable AI-generated commit messages and PR descriptions even if prOptions.ai is configured                                                             | `false`      |
+| `--render-dir`     |       | With --dry-run, write each repo's planned file changes to \<path>/\<repo>/ and list them in \<path>/render.json. The directory must be empty or missing | -            |
+| `--dry-run`        | `-d`  | Show what would be done without making changes                                                                                                          | `false`      |
+| `--work-dir`       | `-w`  | Temporary directory for cloning                                                                                                                         | `./tmp`      |
+| `--retries`        | `-r`  | Number of retries for network operations (0 to disable)                                                                                                 | `3`          |
+| `--no-delete`      |       | Skip deletion of orphaned resources even if deleteOrphaned is configured                                                                                | `false`      |
+
+<!-- xfg:generated:end -->
 
 !!! note "GitHub-Only Settings"
-    Repository settings, rulesets, labels, and variables management only works with GitHub repositories. Azure DevOps and GitLab repos are skipped for settings.
+    Repository settings, rulesets, labels, code scanning, Actions settings, variables, collaborators, and environments management only works with GitHub repositories. Azure DevOps and GitLab repos are skipped for settings.
 
 ### Examples
 
@@ -51,21 +57,42 @@ xfg sync --config ./config.yaml --no-delete
 ### Output
 
 ```text
-Loading config from: ./config.yaml
-Found 3 repositories with rulesets
+Loading config from: /work/config.yaml
+Found 2 repositories to process
+Target files: .prettierrc.json
+Branch: chore/sync-prettierrc
 
-[1/3] your-org/frontend: Processing rulesets...
-[1/3] ✓ your-org/frontend: 1 created, 0 updated, 0 unchanged
+[1/2] your-org/frontend: Processing...
+    Default branch: main (detected via remote HEAD)
+    Writing .prettierrc.json...
+    Staging changes...
+    Committed: 5e2b9d0c7a41f8e3b6d1a09c4f7e2b85d3a6c190 (verified: false)
+    Creating pull request...
+    Handling merge (mode: auto)...
+    Auto-merge enabled. PR will merge when checks pass.
+[1/2] ✓ your-org/frontend: PR created successfully
 
-[2/3] your-org/backend: Processing rulesets...
-[2/3] ✓ your-org/backend: 0 created, 1 updated, 0 unchanged
+    your-org/frontend - Repo Settings:
+        ~ deleteBranchOnMerge: false → true
+[2/2] your-org/shared: Processing...
+    Default branch: main (detected via remote HEAD)
+    Writing .prettierrc.json...
+[2/2] ⊘ your-org/shared: Skipped - No changes detected
+[2/2] ✓ your-org/shared: Repo Settings: No changes needed
 
-[3/3] your-org/shared-lib: Processing rulesets...
-[3/3] ✓ your-org/shared-lib: 0 created, 0 updated, 1 unchanged
+~ your-org/frontend
+    + .prettierrc.json
+    + .xfg.json
 
-==================================================
-Completed: 3 succeeded, 0 skipped, 0 failed
+Plan: 2 files (2 to create)
+
+~ your-org/frontend
+    ! deleteBranchOnMerge: false → true
+
+Plan: 1 setting (1 to update)
 ```
+
+The sample is abridged: the report also prints each file's diff lines. `.xfg.json` appears when a file has `deleteOrphaned: true`.
 
 ## Secrets Sync Command
 
@@ -77,13 +104,17 @@ xfg secrets sync --config <path> [options]
 
 ### Secrets Options
 
-| Option        | Alias | Description                                                              | Default      |
-| ------------- | ----- | ------------------------------------------------------------------------ | ------------ |
-| `--config`    | `-c`  | Path to YAML config file                                                 | **Required** |
-| `--dry-run`   | `-d`  | Show what would be done without making changes                           | `false`      |
-| `--work-dir`  | `-w`  | Temporary directory for cloning                                          | `./tmp`      |
-| `--retries`   | `-r`  | Number of retries for network operations                                 | `3`          |
-| `--no-delete` |       | Skip deletion of orphaned secrets even if `deleteOrphaned` is configured | `false`      |
+<!-- xfg:generated cli:secrets-sync -->
+
+| Option        | Alias | Description                                             | Default      |
+| ------------- | ----- | ------------------------------------------------------- | ------------ |
+| `--config`    | `-c`  | Path to xfg config file                                 | **Required** |
+| `--dry-run`   | `-d`  | Show what would be done without making changes          | `false`      |
+| `--no-delete` |       | Skip deletion of orphaned secrets                       | `false`      |
+| `--work-dir`  | `-w`  | Temporary directory for cloning                         | `./tmp`      |
+| `--retries`   | `-r`  | Number of retries for network operations (0 to disable) | `3`          |
+
+<!-- xfg:generated:end -->
 
 !!! note "GitHub-Only"
     Secrets management only works with GitHub repositories. Non-GitHub repos are skipped.
@@ -104,20 +135,17 @@ MY_SECRET=value xfg secrets sync --config ./config.yaml --no-delete
 ### Secrets Output
 
 ```text
-[1/2] your-org/frontend: Secrets
-  + MY_API_KEY
-  + DATABASE_URL
-
-[1/2] ✓ your-org/frontend: Secrets: 2 created, 0 updated, 0 deleted
-
-[2/2] your-org/backend: Secrets
-  ~ DEPLOY_TOKEN (update)
-
-[2/2] ✓ your-org/backend: Secrets: 0 created, 1 updated, 0 deleted
-
-==================================================
-Completed: 2 succeeded, 0 skipped, 0 failed
+[1/2] ✓ your-org/frontend: Secrets: [DRY RUN] 2 created
+        + secret "MY_API_KEY"
+        + secret "DATABASE_URL"
+      Plan: 2 secrets (2 to create)
+[2/2] ✓ your-org/backend: Secrets: [DRY RUN] 1 updated, 1 deleted
+        ~ secret "DEPLOY_TOKEN" (update, value write-only)
+        - secret "OLD_TOKEN"
+      Plan: 2 secrets (1 to update, 1 to delete)
 ```
+
+Without `--dry-run` each repo line reads `Secrets: Applied: ...` and each `Plan:` line becomes `Applied:` in the past tense, for example `Applied: 2 secrets (2 created)`. See [Secrets — Dry Run Output](../configuration/secrets.md#dry-run-output).
 
 ## Priority Order
 

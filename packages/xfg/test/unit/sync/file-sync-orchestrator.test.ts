@@ -1,6 +1,6 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import { strict as assert } from "node:assert";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { FileSyncOrchestrator } from "../../../src/sync/file-sync-orchestrator.js";
@@ -13,11 +13,17 @@ import {
   createDiffStats,
   incrementDiffStats,
 } from "../../../src/sync/diff-utils.js";
-import type { IFileWriter, IManifestManager } from "../../../src/sync/types.js";
+import type {
+  IFileWriter,
+  IManifestManager,
+  IRenderWriter,
+} from "../../../src/sync/types.js";
 import type { GitHubRepoInfo } from "../../../src/repo/index.js";
 import type { RepoConfig } from "../../../src/config/types.js";
 
-const testDir = join(tmpdir(), "file-sync-orchestrator-test-" + Date.now());
+let testDir: string;
+
+const noopRenderWriter: IRenderWriter = { write: () => {} };
 
 describe("FileSyncOrchestrator", () => {
   let workDir: string;
@@ -31,7 +37,8 @@ describe("FileSyncOrchestrator", () => {
   };
 
   beforeEach(() => {
-    workDir = join(testDir, `workspace-${Date.now()}`);
+    testDir = mkdtempSync(join(tmpdir(), "xfg-file-sync-orchestrator-"));
+    workDir = join(testDir, "workspace");
     mkdirSync(workDir, { recursive: true });
   });
 
@@ -111,7 +118,8 @@ describe("FileSyncOrchestrator", () => {
       const orchestrator = new FileSyncOrchestrator(
         mockFileWriter,
         mockManifestManager,
-        mockLogger
+        mockLogger,
+        noopRenderWriter
       );
 
       const repoConfig: RepoConfig = {
@@ -154,7 +162,8 @@ describe("FileSyncOrchestrator", () => {
       const orchestrator = new FileSyncOrchestrator(
         mockFileWriter,
         mockManifestManager,
-        mockLogger
+        mockLogger,
+        noopRenderWriter
       );
 
       const repoConfig: RepoConfig = {
@@ -193,7 +202,8 @@ describe("FileSyncOrchestrator", () => {
       const orchestrator = new FileSyncOrchestrator(
         mockFileWriter,
         mockManifestManager,
-        mockLogger
+        mockLogger,
+        noopRenderWriter
       );
 
       const repoConfig: RepoConfig = {
@@ -217,43 +227,46 @@ describe("FileSyncOrchestrator", () => {
       assert.equal(diffSummaries.length, 1);
     });
 
-    test("calculates diff stats for non-dry-run", async () => {
+    test("counts orphan deletes and manifest updates added after the write", async () => {
       const { gitOps } = createMockAuthenticatedGitOps({});
       const { mock: mockLogger } = createMockLogger();
 
-      const fileChanges = new Map([
-        [
-          "new.json",
-          { fileName: "new.json", content: "{}", action: "create" as const },
-        ],
-        [
-          "updated.json",
-          {
-            fileName: "updated.json",
-            content: "{}",
-            action: "update" as const,
-          },
-        ],
-      ]);
-      const mockFileWriter = createMockFileWriter(fileChanges);
+      const mockFileWriter = createMockFileWriter(
+        new Map([
+          [
+            "new.json",
+            { fileName: "new.json", content: "{}", action: "create" as const },
+          ],
+        ])
+      );
       const mockManifestManager = createMockManifestManager();
+      mockManifestManager.deleteOrphans = (_files, _options, deps) => {
+        deps.fileChanges.set("orphan.json", {
+          fileName: "orphan.json",
+          content: null,
+          action: "delete",
+        });
+      };
+      mockManifestManager.saveUpdatedManifest = (_w, _m, _e, _d, changes) => {
+        changes.set(".xfg.json", {
+          fileName: ".xfg.json",
+          content: "{}",
+          action: "update",
+        });
+      };
 
       const orchestrator = new FileSyncOrchestrator(
         mockFileWriter,
         mockManifestManager,
-        mockLogger
+        mockLogger,
+        noopRenderWriter
       );
 
-      const repoConfig: RepoConfig = {
-        git: mockRepoInfo.gitUrl,
-        files: [
-          { fileName: "new.json", content: {} },
-          { fileName: "updated.json", content: {} },
-        ],
-      };
-
       const result = await orchestrator.sync(
-        repoConfig,
+        {
+          git: mockRepoInfo.gitUrl,
+          files: [{ fileName: "new.json", content: {} }],
+        },
         mockRepoInfo,
         { gitOps, baseBranch: "main", cleanup: () => {} },
         {
@@ -267,6 +280,104 @@ describe("FileSyncOrchestrator", () => {
 
       assert.equal(result.diffStats.newCount, 1);
       assert.equal(result.diffStats.modifiedCount, 1);
+      assert.equal(result.diffStats.deletedCount, 1);
+    });
+
+    describe("renderDir", () => {
+      function createRecordingRenderWriter(): IRenderWriter & {
+        calls: Array<{ renderDir: string; repoName: string; files: string[] }>;
+      } {
+        const calls: Array<{
+          renderDir: string;
+          repoName: string;
+          files: string[];
+        }> = [];
+        return {
+          calls,
+          write: (renderDir, repoName, fileChanges) => {
+            calls.push({ renderDir, repoName, files: [...fileChanges.keys()] });
+          },
+        };
+      }
+
+      async function syncWith(
+        renderWriter: IRenderWriter,
+        options: { dryRun: boolean; renderDir?: string }
+      ): Promise<void> {
+        const { gitOps } = createMockAuthenticatedGitOps({});
+        const { mock: mockLogger } = createMockLogger();
+        const manifestManager = createMockManifestManager();
+        manifestManager.saveUpdatedManifest = (_w, _m, _e, _d, changes) => {
+          changes.set(".xfg.json", {
+            fileName: ".xfg.json",
+            content: "{}",
+            action: "update",
+          });
+        };
+        const orchestrator = new FileSyncOrchestrator(
+          createMockFileWriter(
+            new Map([
+              [
+                "config.json",
+                {
+                  fileName: "config.json",
+                  content: "{}",
+                  action: "create" as const,
+                },
+              ],
+            ])
+          ),
+          manifestManager,
+          mockLogger,
+          renderWriter
+        );
+
+        await orchestrator.sync(
+          {
+            git: mockRepoInfo.gitUrl,
+            files: [{ fileName: "config.json", content: {} }],
+          },
+          mockRepoInfo,
+          { gitOps, baseBranch: "main", cleanup: () => {} },
+          {
+            branchName: "chore/sync",
+            workDir,
+            configId: "test",
+            executor: createMockExecutor().mock,
+            ...options,
+          }
+        );
+      }
+
+      test("renders the repo's file changes, manifest included, in dry-run", async () => {
+        const renderWriter = createRecordingRenderWriter();
+
+        await syncWith(renderWriter, { dryRun: true, renderDir: "/out" });
+
+        assert.deepEqual(renderWriter.calls, [
+          {
+            renderDir: "/out",
+            repoName: "test/repo",
+            files: ["config.json", ".xfg.json"],
+          },
+        ]);
+      });
+
+      test("does not render without renderDir", async () => {
+        const renderWriter = createRecordingRenderWriter();
+
+        await syncWith(renderWriter, { dryRun: true });
+
+        assert.equal(renderWriter.calls.length, 0);
+      });
+
+      test("does not render outside dry-run", async () => {
+        const renderWriter = createRecordingRenderWriter();
+
+        await syncWith(renderWriter, { dryRun: false, renderDir: "/out" });
+
+        assert.equal(renderWriter.calls.length, 0);
+      });
     });
   });
 });

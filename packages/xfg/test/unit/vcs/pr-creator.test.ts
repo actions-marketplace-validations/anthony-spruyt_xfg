@@ -1,21 +1,22 @@
 import { describe, test } from "node:test";
 import { strict as assert } from "node:assert";
-import { existsSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  loadDefaultTemplate,
   formatPRBody,
   formatPRTitle,
   createPR,
   mergePR,
   FileAction,
 } from "../../../src/vcs/pr-creator.js";
+import { SyncError } from "../../../src/shared/errors.js";
 import type { GitHubRepoInfo } from "../../../src/repo/index.js";
 import type { ICommandExecutor } from "../../../src/shared/command-executor.js";
 
 const stubExecutor: ICommandExecutor = { exec: async () => "" };
 
-// Helper to create a mock repo info for tests
 function createMockRepoInfo(
   overrides: Partial<GitHubRepoInfo> = {}
 ): GitHubRepoInfo {
@@ -68,13 +69,10 @@ describe("formatPRBody", () => {
     assert.ok(result.includes("Deleted `old.json`"));
   });
 
-  test("preserves markdown formatting", () => {
-    const files: FileAction[] = [{ fileName: "config.json", action: "create" }];
+  test("keeps file names containing backticks as inline code", () => {
+    const files: FileAction[] = [{ fileName: "we`ird.md", action: "create" }];
     const result = formatPRBody(files, repoInfo);
-    // Should contain markdown headers or formatting
-    assert.ok(
-      result.includes("##") || result.includes("*") || result.includes("-")
-    );
+    assert.ok(result.includes("- Created ``we`ird.md``"));
   });
 
   test("handles multiple files", () => {
@@ -175,69 +173,31 @@ describe("formatPRTitle", () => {
   });
 });
 
-describe("loadPRTemplate (via formatPRBody)", () => {
-  // Get the expected path for PR.md
+describe("default PR template", () => {
   const __filename = fileURLToPath(import.meta.url);
   const __dirname = dirname(__filename);
   const templatePath = join(__dirname, "..", "..", "..", "PR.md");
   const repoInfo = createMockRepoInfo();
+  const files: FileAction[] = [{ fileName: "config.json", action: "create" }];
 
-  test("loads PR.md template when file exists", () => {
-    // Verify PR.md exists in the project
-    assert.ok(
-      existsSync(templatePath),
-      `PR.md should exist at ${templatePath}`
-    );
+  test("default body is PR.md rendered", () => {
+    const template = readFileSync(templatePath, "utf-8");
 
-    // formatPRBody should use content from PR.md
-    const files: FileAction[] = [{ fileName: "config.json", action: "create" }];
-    const result = formatPRBody(files, repoInfo);
-
-    // The actual PR.md has specific content we can verify
-    // It should contain markdown formatting from the template
-    assert.ok(result.length > 50, "Template should have substantial content");
-  });
-
-  test("template contains expected sections", () => {
-    const files: FileAction[] = [{ fileName: "config.json", action: "create" }];
-    const result = formatPRBody(files, repoInfo);
-
-    // PR.md should have summary section and automation note
-    assert.ok(
-      result.includes("xfg") ||
-        result.includes("Summary") ||
-        result.includes("Changes"),
-      "Template should have expected sections"
+    assert.equal(
+      formatPRBody(files, repoInfo),
+      formatPRBody(files, repoInfo, template)
     );
   });
 
-  test("fallback template structure is valid", () => {
-    // The fallback template (in case PR.md is missing) has a specific structure
-    // We verify by checking that formatPRBody always returns valid content
-    const files: FileAction[] = [{ fileName: "test.json", action: "create" }];
-    const result = formatPRBody(files, repoInfo);
+  test("throws an error naming the path when the template is missing", () => {
+    const missing = join(__dirname, "no-such-dir", "PR.md");
 
-    // Should have the filename
-    assert.ok(result.includes("test.json"));
-
-    // Should have the action text
-    assert.ok(result.includes("Created"));
-
-    // Should have some structure (markdown headers or bullets)
-    assert.ok(
-      result.includes("#") || result.includes("-") || result.includes("*"),
-      "Should have markdown formatting"
-    );
-  });
-
-  test("interpolates repo variables in default template", () => {
-    const files: FileAction[] = [{ fileName: "config.json", action: "create" }];
-    const result = formatPRBody(files, repoInfo);
-
-    // Default PR.md uses ${xfg:repo.fullName}
-    assert.ok(
-      result.includes("test-org/test-repo"),
-      "Should interpolate repo.fullName"
+    assert.throws(
+      () => loadDefaultTemplate(missing),
+      (error: Error) =>
+        error instanceof SyncError &&
+        error.message.includes("Failed to read default PR template") &&
+        error.message.includes(missing)
     );
   });
 });
@@ -254,15 +214,6 @@ describe("skip action handling", () => {
       const result = formatPRBody(files, repoInfo);
       assert.ok(result.includes("config.json"));
       assert.ok(!result.includes("skipped.json"));
-    });
-
-    test("handles all files skipped gracefully", () => {
-      const files: FileAction[] = [
-        { fileName: "skipped.json", action: "skip" },
-      ];
-      const result = formatPRBody(files, repoInfo);
-      // Should still return valid markdown, even if empty changes
-      assert.ok(typeof result === "string");
     });
 
     test("mixed actions: only shows created/updated files", () => {
@@ -310,7 +261,6 @@ describe("skip action handling", () => {
         { fileName: "skipped2.json", action: "skip" },
       ];
       const result = formatPRTitle(files);
-      // 4 actual changes, 2 skipped - title should show 4
       assert.strictEqual(result, "chore: sync 4 config files");
     });
 
@@ -320,7 +270,6 @@ describe("skip action handling", () => {
         { fileName: "b.json", action: "skip" },
       ];
       const result = formatPRTitle(files);
-      // Edge case: no actual changes - should handle gracefully
       assert.ok(typeof result === "string");
     });
   });
@@ -342,7 +291,7 @@ describe("createPR", () => {
       branchName: "chore/sync-config",
       baseBranch: "main",
       files,
-      workDir: "/tmp/test",
+      workDir: "/work/repo",
       dryRun: false,
       executor: mockExecutor,
     });
@@ -358,7 +307,7 @@ describe("createPR", () => {
       branchName: "chore/sync-config",
       baseBranch: "main",
       files,
-      workDir: "/tmp/test",
+      workDir: "/work/repo",
       dryRun: true,
       executor: stubExecutor,
     });
@@ -379,7 +328,7 @@ describe("createPR", () => {
       branchName: "chore/sync-config",
       baseBranch: "main",
       files,
-      workDir: "/tmp/test",
+      workDir: "/work/repo",
       dryRun: true,
       executor: stubExecutor,
     });
@@ -407,7 +356,7 @@ describe("mergePR", () => {
         strategy: "squash",
         deleteBranch: true,
       },
-      workDir: "/tmp/test",
+      workDir: "/work/repo",
       dryRun: false,
       executor: mockExecutor,
     });
@@ -424,7 +373,7 @@ describe("mergePR", () => {
         strategy: "squash",
         deleteBranch: true,
       },
-      workDir: "/tmp/test",
+      workDir: "/work/repo",
       dryRun: true,
       executor: stubExecutor,
     });
@@ -444,7 +393,7 @@ describe("mergePR", () => {
         strategy: "squash",
         deleteBranch: true,
       },
-      workDir: "/tmp/test",
+      workDir: "/work/repo",
       dryRun: true,
       executor: stubExecutor,
     });
@@ -464,7 +413,7 @@ describe("mergePR", () => {
         strategy: "squash",
         deleteBranch: true,
       },
-      workDir: "/tmp/test",
+      workDir: "/work/repo",
       dryRun: true,
       executor: stubExecutor,
     });

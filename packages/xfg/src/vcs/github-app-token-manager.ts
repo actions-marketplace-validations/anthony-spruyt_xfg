@@ -2,15 +2,19 @@ import { createSign } from "node:crypto";
 import { withRetry } from "../shared/retry-utils.js";
 import { SyncError } from "../shared/errors.js";
 import type { GitHubRepoInfo } from "../repo/index.js";
+import {
+  GitHubHostNotAllowedError,
+  GitHubHostPolicy,
+  type IGitHubHostPolicy,
+} from "../shared/github-host-policy.js";
 
 /** Duration to cache tokens (45 minutes in milliseconds) */
 const TOKEN_CACHE_DURATION_MS = 45 * 60 * 1000;
 
 interface Installation {
   id: number;
-  account: {
-    login: string;
-  };
+  // Enterprise installations have an account with slug/name but no login
+  account: { login?: string } | null;
 }
 
 interface TokenResponse {
@@ -47,9 +51,22 @@ export class GitHubAppTokenManager {
   /** Map of "apiHost:owner" -> cached token */
   private tokenCache = new Map<string, CachedToken>();
 
-  constructor(clientId: string, privateKey: string) {
+  private readonly hostPolicy: IGitHubHostPolicy;
+
+  constructor(
+    clientId: string,
+    privateKey: string,
+    hostPolicy: IGitHubHostPolicy = new GitHubHostPolicy()
+  ) {
     this.clientId = clientId;
     this.privateKey = privateKey;
+    this.hostPolicy = hostPolicy;
+  }
+
+  private assertApiHostAllowed(apiHost: string): void {
+    if (!this.hostPolicy.isAllowedApiHost(apiHost)) {
+      throw new GitHubHostNotAllowedError(apiHost);
+    }
   }
 
   /**
@@ -88,36 +105,52 @@ export class GitHubAppTokenManager {
    * Stores installations in an internal map for later lookup.
    */
   async discoverInstallations(apiHost: string): Promise<void> {
-    const url = `https://${apiHost}/app/installations`;
+    this.assertApiHostAllowed(apiHost);
     const jwt = this.generateJWT();
+    const firstUrl = `https://${apiHost}/app/installations?per_page=100`;
+    const origin = new URL(firstUrl).origin;
+    let url: string | undefined = firstUrl;
 
-    const response = await withRetry(async () => {
-      const res = await fetch(url, {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${jwt}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-        },
+    while (url) {
+      const pageOrigin = new URL(url).origin;
+      if (pageOrigin !== origin) {
+        throw new SyncError(
+          `GitHub App installations: refusing to follow a pagination link to ${pageOrigin}`
+        );
+      }
+      const pageUrl: string = url;
+      const response = await withRetry(async () => {
+        const res = await fetch(pageUrl, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${jwt}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+          },
+        });
+
+        await assertOkResponse(res, "GitHub App installations");
+        return res;
       });
 
-      await assertOkResponse(res, "GitHub App installations");
-      return res;
-    });
+      const installations = (await response.json()) as Installation[];
+      for (const installation of installations) {
+        const login = installation.account?.login;
+        if (!login) continue;
+        this.installations.set(
+          installationKey(apiHost, login),
+          installation.id
+        );
+      }
 
-    const installations = (await response.json()) as Installation[];
-
-    for (const installation of installations) {
-      const key = `${apiHost}:${installation.account.login}`;
-      this.installations.set(key, installation.id);
+      url = nextPageUrl(response.headers.get("link"));
     }
 
     this.discoveredHosts.add(apiHost);
   }
 
   getInstallationId(apiHost: string, owner: string): number | undefined {
-    const key = `${apiHost}:${owner}`;
-    return this.installations.get(key);
+    return this.installations.get(installationKey(apiHost, owner));
   }
 
   /**
@@ -129,12 +162,13 @@ export class GitHubAppTokenManager {
     apiHost: string,
     owner: string
   ): Promise<string | null> {
+    this.assertApiHostAllowed(apiHost);
     const installationId = this.getInstallationId(apiHost, owner);
     if (installationId === undefined) {
       return null;
     }
 
-    const cacheKey = `${apiHost}:${owner}`;
+    const cacheKey = installationKey(apiHost, owner);
 
     // Check cache
     const cached = this.tokenCache.get(cacheKey);
@@ -177,6 +211,9 @@ export class GitHubAppTokenManager {
    * Derives the API host from the repository host.
    */
   async getTokenForRepo(repoInfo: GitHubRepoInfo): Promise<string | null> {
+    if (!this.hostPolicy.isAllowed(repoInfo.host)) {
+      throw new GitHubHostNotAllowedError(repoInfo.host);
+    }
     const apiHost = deriveApiHost(repoInfo.host);
 
     // Auto-discover if needed
@@ -191,12 +228,21 @@ export class GitHubAppTokenManager {
    * FOR TESTING ONLY: Manually expire a cached token.
    */
   _expireCacheForTesting(apiHost: string, owner: string): void {
-    const cacheKey = `${apiHost}:${owner}`;
+    const cacheKey = installationKey(apiHost, owner);
     const cached = this.tokenCache.get(cacheKey);
     if (cached) {
       cached.expiresAt = 0;
     }
   }
+}
+
+// GitHub logins are case-insensitive; config URLs may not match the canonical casing.
+function installationKey(apiHost: string, owner: string): string {
+  return `${apiHost}:${owner.toLowerCase()}`;
+}
+
+function nextPageUrl(linkHeader: string | null): string | undefined {
+  return linkHeader?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
 }
 
 /**
@@ -217,8 +263,9 @@ function base64UrlEncode(data: string | Buffer): string {
  * - ghe.example.com -> ghe.example.com/api/v3
  */
 function deriveApiHost(host: string): string {
-  if (host === "github.com") {
+  const lower = host.toLowerCase();
+  if (lower === "github.com") {
     return "api.github.com";
   }
-  return `${host}/api/v3`;
+  return `${lower}/api/v3`;
 }

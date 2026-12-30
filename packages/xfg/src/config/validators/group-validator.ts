@@ -6,7 +6,8 @@ import type {
 import { resolveExtendsChain } from "../extends-resolver.js";
 import { isPlainObject } from "../../shared/type-guards.js";
 import { ValidationError } from "../../shared/errors.js";
-import { validateBranchName } from "../../shared/branch-validation.js";
+import { validatePrOptions } from "./pr-options-validator.js";
+import { validateFileName } from "./file-validator.js";
 import {
   validateFileConfigFields,
   validateSettings,
@@ -153,6 +154,7 @@ export function validateGroups(config: RawConfig): void {
     if (group.files) {
       for (const [fileName, fileConfig] of Object.entries(group.files)) {
         if (fileName === "inherit") continue;
+        validateFileName(fileName);
         if (fileConfig === false) continue;
         if (fileConfig === undefined) continue;
 
@@ -168,9 +170,7 @@ export function validateGroups(config: RawConfig): void {
       validateSettings(group.settings, `groups.${groupName}`, rootCtx);
     }
 
-    if (group.prOptions?.branch !== undefined) {
-      validateBranchName(group.prOptions.branch);
-    }
+    validatePrOptions(group.prOptions, `groups.${groupName}`);
   }
 
   validateNoCircularExtends(config.groups);
@@ -240,6 +240,7 @@ export function validateConditionalGroups(config: RawConfig): void {
     if (entry.files) {
       for (const [fileName, fileConfig] of Object.entries(entry.files)) {
         if (fileName === "inherit") continue;
+        validateFileName(fileName);
         if (fileConfig === false) continue;
         if (fileConfig === undefined) continue;
 
@@ -255,8 +256,6 @@ export function validateConditionalGroups(config: RawConfig): void {
       validateSettings(entry.settings, ctx, rootCtx);
     }
 
-    if (entry.prOptions?.branch !== undefined) {
-      validateBranchName(entry.prOptions.branch);
-    }
+    validatePrOptions(entry.prOptions, ctx);
   }
 }

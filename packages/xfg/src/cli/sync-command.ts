@@ -1,13 +1,15 @@
 import { resolve } from "node:path";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import {
   loadRawConfig,
   normalizeConfig,
   validateForSync,
+  validateNormalizedConfig,
 } from "../config/index.js";
 import { ValidationError, SyncError } from "../shared/errors.js";
 import { validateBranchName } from "./branch-utils.js";
-import { createTokenManager } from "../vcs/index.js";
+import { createTokenManagerFromEnv } from "../vcs/index.js";
+import { createGitHubHostPolicyFromEnv } from "../shared/github-host-policy.js";
 import { RepositoryProcessor } from "../sync/index.js";
 import { ProcessExecutor } from "../shared/command-executor.js";
 import { Logger } from "../shared/logger.js";
@@ -79,7 +81,21 @@ function displayReports(
     settings: settingsReport,
     dryRun,
     summaryPath: process.env.GITHUB_STEP_SUMMARY,
+    log: logger,
   });
+}
+
+function resolveRenderDir(path: string, dryRun: boolean | undefined): string {
+  if (!dryRun) {
+    throw new ValidationError("--render-dir requires --dry-run");
+  }
+  const renderDir = resolve(path);
+  if (existsSync(renderDir) && readdirSync(renderDir).length > 0) {
+    throw new ValidationError(
+      `Render directory must be empty or missing: ${renderDir}`
+    );
+  }
+  return renderDir;
 }
 
 export async function runSync(
@@ -100,6 +116,13 @@ export async function runSync(
     throw new ValidationError(`Config path not found: ${configPath}`);
   }
 
+  if (options.renderDir) {
+    options = {
+      ...options,
+      renderDir: resolveRenderDir(options.renderDir, options.dryRun),
+    };
+  }
+
   logger.log(`Loading config from: ${configPath}`);
   if (options.dryRun) {
     logger.log("Running in DRY RUN mode - no changes will be made\n");
@@ -108,6 +131,7 @@ export async function runSync(
   const rawConfig = loadRawConfig(configPath);
   validateForSync(rawConfig);
   const config = normalizeConfig(rawConfig, process.env);
+  validateNormalizedConfig(config);
   const fileNames = getUniqueFileNames(config);
 
   let branchName: string;
@@ -123,20 +147,16 @@ export async function runSync(
   logger.log(`Target files: ${formatFileNames(fileNames)}`);
   logger.log(`Branch: ${branchName}\n`);
 
-  const tokenManager = createTokenManager(
-    process.env.XFG_GITHUB_CLIENT_ID && process.env.XFG_GITHUB_APP_PRIVATE_KEY
-      ? {
-          clientId: process.env.XFG_GITHUB_CLIENT_ID,
-          privateKey: process.env.XFG_GITHUB_APP_PRIVATE_KEY,
-        }
-      : undefined
-  );
+  const hostPolicy = createGitHubHostPolicyFromEnv(process.env);
+  const tokenManager = createTokenManagerFromEnv(process.env, hostPolicy);
 
   const processor = deps.processorFactory
     ? deps.processorFactory()
     : new RepositoryProcessor(undefined, logger, {
         tokenManager,
         envToken: process.env.GH_TOKEN,
+        hostPolicy,
+        aiEnv: process.env,
       });
 
   const ctx: RepoIterationContext = {
@@ -154,6 +174,7 @@ export async function runSync(
         logger
       ),
     tokenManager,
+    hostPolicy,
     reportResults: [],
     lifecycleReportInputs: [],
     settingsCollector: new ResultsCollector(),

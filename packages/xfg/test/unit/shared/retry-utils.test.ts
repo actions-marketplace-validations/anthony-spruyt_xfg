@@ -94,6 +94,13 @@ describe("isPermanentError", () => {
     const error = new Error("Validation Failed (HTTP 422)");
     assert.equal(isPermanentError(error), true);
   });
+
+  test("returns false for a timeout whose repo name ends a token in 401", () => {
+    const error = new Error(
+      "git push https://github.com/o/xfg-sync-test-1759842940401-a1b2c3: connection timed out"
+    );
+    assert.equal(isPermanentError(error), false);
+  });
 });
 
 describe("isTransientError", () => {
@@ -151,6 +158,31 @@ describe("isTransientError", () => {
     const error = new Error("Some random error");
     assert.equal(isTransientError(error), false);
   });
+
+  for (const repo of [
+    "spruyt-labs/xfg-sync-test-1759842943429-a1b2c3",
+    "spruyt-labs/xfg-sync-test-1759842943500-a1b2c3",
+    "spruyt-labs/xfg-sync-test-1759842943503-a1b2c3",
+  ]) {
+    test(`returns false for a 404 whose repo name ends a token in a status code: ${repo}`, () => {
+      const error = new Error(
+        `Command failed: gh api repos/${repo}/contents/x\ngh: Not Found (HTTP 404)`
+      );
+      assert.equal(isTransientError(error), false);
+    });
+  }
+
+  for (const message of [
+    "GitHub App access token: 503 - upstream unavailable",
+    "fatal: unable to fetch: The requested URL returned error: 502",
+    "gh: Server Error (HTTP 500)",
+    "HTTP 504: Gateway Timeout",
+    "Request failed with status 429",
+  ]) {
+    test(`returns true for a standalone status code: ${message}`, () => {
+      assert.equal(isTransientError(new Error(message)), true);
+    });
+  }
 });
 
 describe("isRateLimitError", () => {
@@ -241,8 +273,47 @@ describe("withRetry", () => {
         { retries: 3 }
       );
     }, /Permission denied/);
-    // Key assertion: only 1 attempt, no retries for permanent errors
     assert.equal(attempts, 1);
+  });
+
+  test("stops immediately when abortOn matches an otherwise transient error", async () => {
+    let attempts = 0;
+    let delayed = false;
+    await assert.rejects(
+      () =>
+        withRetry(
+          async () => {
+            attempts++;
+            throw new Error("HTTP 403: Rate Limit Exceeded");
+          },
+          {
+            retries: 3,
+            abortOn: (error) => error.message.includes("403"),
+            _delay: async () => {
+              delayed = true;
+            },
+          }
+        ),
+      /Rate Limit Exceeded/
+    );
+    assert.equal(attempts, 1);
+    assert.equal(delayed, false);
+  });
+
+  test("still retries errors abortOn does not match", async () => {
+    let attempts = 0;
+    await assert.rejects(
+      () =>
+        withRetry(
+          async () => {
+            attempts++;
+            throw new Error("Connection timed out");
+          },
+          { retries: 2, abortOn: () => false }
+        ),
+      /Connection timed out/
+    );
+    assert.equal(attempts, 3);
   });
 
   test("throws last error after exhausting retries", async () => {
@@ -324,7 +395,6 @@ describe("withRetry", () => {
       { retries: 3, log: mockLog }
     );
 
-    // Verify credentials were sanitized in log output
     assert.equal(logs.length, 2); // 2 failed attempts before success
     for (const log of logs) {
       assert.ok(!log.includes("secret123"), "Token should be sanitized");

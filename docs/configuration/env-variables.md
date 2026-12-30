@@ -13,6 +13,7 @@ Use `${VAR}` syntax in string values to inject environment variables at runtime.
 ## Example
 
 ```yaml
+id: env-variables
 files:
   app.config.json:
     content:
@@ -31,6 +32,17 @@ export API_URL=https://api.example.com
 export SECRET=my-secret-key
 xfg sync --config ./config.yaml
 ```
+
+## Credential Variables
+
+xfg refuses to interpolate the credentials it uses itself, so a config can't write them into a file in a target repo. These names fail validation in any case, with or without `:-` or `:?`:
+
+- `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`
+- `XFG_GITHUB_CLIENT_ID`, `XFG_GITHUB_APP_PRIVATE_KEY`
+- `AZURE_DEVOPS_EXT_PAT`, `GITLAB_TOKEN`
+- `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
+
+To ship one of these values to a repo on purpose, export it under another name. `$${GH_TOKEN}` still writes the literal text `${GH_TOKEN}`.
 
 ## Escaping Variable Syntax
 
@@ -67,6 +79,7 @@ This follows the same escape convention used by Docker Compose.
 ## Full Example
 
 ```yaml
+id: env-variables
 files:
   app.config.json:
     content:

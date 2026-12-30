@@ -8,18 +8,24 @@ import {
 } from "./file-validator.js";
 import { validateRuleset } from "./ruleset-validator.js";
 import { validateRepoSettings } from "./repo-settings-validator.js";
+import { validateActionsSettings } from "./actions-validator.js";
+import { assertNoRootInherit, validateInheritFlag } from "./inherit-flag.js";
 import { isPlainObject } from "../../shared/type-guards.js";
+import { arrayValues, explainNotArray } from "../array-directive.js";
 import { ValidationError } from "../../shared/errors.js";
 import type {
   CodeScanningState,
   CodeScanningQuerySuite,
   CodeScanningLanguage,
+  RawCodeScanningSettings,
+  DeploymentBranchPolicy,
 } from "../types.js";
 
 export interface RootSettingsContext {
   rulesetNames: string[];
   hasRepoSettings: boolean;
   hasCodeScanningSettings: boolean;
+  hasActionsSettings: boolean;
   labelNames: string[];
 }
 
@@ -35,6 +41,9 @@ export function buildRootSettingsContext(
     hasCodeScanningSettings:
       config.settings?.codeScanning !== undefined &&
       config.settings.codeScanning !== false,
+    hasActionsSettings:
+      config.settings?.actions !== undefined &&
+      config.settings.actions !== false,
     labelNames: config.settings?.labels
       ? Object.keys(config.settings.labels).filter((k) => k !== "inherit")
       : [],
@@ -137,6 +146,20 @@ export function validateFileConfigFields(
   }
 }
 
+/** `inherit` on a ruleset, label or environment entry; root entries have nothing to inherit. */
+function validateEntryInherit(
+  entry: unknown,
+  kind: string,
+  name: string,
+  context: string,
+  isRoot: boolean
+): void {
+  if (!isPlainObject(entry)) return;
+  const entryName = `${kind} '${name}'`;
+  if (isRoot) assertNoRootInherit(entry, entryName, context);
+  validateInheritFlag(entry, `${context}: ${entryName}`);
+}
+
 function validateLabel(label: unknown, name: string, context: string): void {
   if (!isPlainObject(label)) {
     throw new ValidationError(`${context}: label '${name}' must be an object`);
@@ -194,11 +217,12 @@ function validateCodeScanningSettings(
     throw new ValidationError(`${context}: must be an object`);
   }
 
-  if (settings.state === undefined) {
-    throw new ValidationError(`${context}: state is required`);
-  }
+  validateInheritFlag(settings, context);
 
-  if (!VALID_CODE_SCANNING_STATES.includes(settings.state as string)) {
+  if (
+    settings.state !== undefined &&
+    !VALID_CODE_SCANNING_STATES.includes(settings.state as string)
+  ) {
     throw new ValidationError(
       `${context}: state must be one of: ${VALID_CODE_SCANNING_STATES.join(", ")}`
     );
@@ -214,16 +238,34 @@ function validateCodeScanningSettings(
   }
 
   if (settings.languages !== undefined) {
-    if (!Array.isArray(settings.languages)) {
-      throw new ValidationError(`${context}: languages must be an array`);
+    const languages = arrayValues(settings.languages);
+    if (languages === null) {
+      throw new ValidationError(
+        explainNotArray(
+          `${context}: languages must be an array or $arrayMerge directive`,
+          settings.languages
+        )
+      );
     }
-    for (const lang of settings.languages) {
+    for (const lang of languages) {
       if (!VALID_CODE_SCANNING_LANGUAGES.includes(lang as string)) {
         throw new ValidationError(
           `${context}: invalid language "${lang}". Valid languages: ${VALID_CODE_SCANNING_LANGUAGES.join(", ")}`
         );
       }
     }
+  }
+}
+
+/** A layer may omit `state` and inherit it, so only the merged block can be checked. */
+export function validateMergedCodeScanningSettings(
+  codeScanning: RawCodeScanningSettings | undefined,
+  context: string
+): void {
+  if (codeScanning && codeScanning.state === undefined) {
+    throw new ValidationError(
+      `${context} codeScanning: state is required, but no layer sets it (a layer with inherit: false drops the inherited state)`
+    );
   }
 }
 
@@ -250,6 +292,7 @@ function validateSettingsRulesets(
       continue;
     }
 
+    validateEntryInherit(ruleset, "ruleset", name, context, !rootCtx);
     validateRuleset(ruleset, name, context);
   }
 }
@@ -274,6 +317,7 @@ function validateSettingsLabels(
       }
       continue;
     }
+    validateEntryInherit(label, "label", name, context, !rootCtx);
     validateLabel(label, name, context);
   }
 }
@@ -312,6 +356,10 @@ function validateSettingsRepo(
     return;
   }
   validateRepoSettings(settings.repo, context);
+  validateInheritFlag(
+    settings.repo as Record<string, unknown>,
+    `${context} repo`
+  );
 }
 
 function validateSettingsCodeScanning(
@@ -339,6 +387,363 @@ function validateSettingsCodeScanning(
   );
 }
 
+function validateSettingsActions(
+  settings: Record<string, unknown>,
+  context: string,
+  rootCtx?: RootSettingsContext
+): void {
+  if (settings.actions === undefined) return;
+  if (settings.actions === false) {
+    if (!rootCtx) {
+      throw new ValidationError(
+        `${context}: actions: false is not valid at root level. Define actions settings or remove the field.`
+      );
+    }
+    if (!rootCtx.hasActionsSettings) {
+      throw new ValidationError(
+        `${context}: Cannot opt out of actions settings — not defined in root settings.actions`
+      );
+    }
+    return;
+  }
+  validateActionsSettings(settings.actions, `${context} actions`);
+}
+
+function validateSettingsSecrets(
+  settings: RawRepoSettings | RawRootSettings,
+  context: string
+): void {
+  if (settings.secrets === undefined) return;
+
+  if (!isPlainObject(settings.secrets)) {
+    throw new ValidationError(`${context}: settings.secrets must be an object`);
+  }
+
+  for (const [name, value] of Object.entries(settings.secrets)) {
+    if (name === "deleteOrphaned" || name === "inherit") {
+      if (value !== undefined && typeof value !== "boolean") {
+        throw new ValidationError(
+          `${context}: settings.secrets.${name} must be a boolean`
+        );
+      }
+      continue;
+    }
+    if (value === false) continue;
+    if (!isPlainObject(value)) {
+      throw new ValidationError(
+        `${context}: secret '${name}' must be an object with an 'env' field, or false to opt out`
+      );
+    }
+  }
+}
+
+const GITHUB_USERNAME_PATTERN =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const COLLABORATORS_KEYS = new Set(["users", "deleteOrphaned", "inherit"]);
+
+function validateSettingsCollaborators(
+  settings: RawRepoSettings | RawRootSettings,
+  context: string
+): void {
+  if (settings.collaborators === undefined) return;
+
+  if (!isPlainObject(settings.collaborators)) {
+    throw new ValidationError(`${context}: collaborators must be an object`);
+  }
+
+  const collaborators = settings.collaborators as Record<string, unknown>;
+  for (const key of Object.keys(collaborators)) {
+    if (!COLLABORATORS_KEYS.has(key)) {
+      throw new ValidationError(
+        `${context}: collaborators: unknown key '${key}'`
+      );
+    }
+  }
+
+  for (const key of ["deleteOrphaned", "inherit"]) {
+    const value = collaborators[key];
+    if (value !== undefined && typeof value !== "boolean") {
+      throw new ValidationError(
+        `${context}: collaborators.${key} must be a boolean`
+      );
+    }
+  }
+
+  if (collaborators.users === undefined) return;
+  const users = arrayValues(collaborators.users);
+  if (users === null) {
+    throw new ValidationError(
+      explainNotArray(
+        `${context}: collaborators.users must be an array of GitHub usernames or $arrayMerge directive`,
+        collaborators.users
+      )
+    );
+  }
+  for (const user of users) {
+    if (typeof user !== "string" || !GITHUB_USERNAME_PATTERN.test(user)) {
+      throw new ValidationError(
+        `${context}: collaborators.users entry '${String(user)}' is not a valid GitHub username`
+      );
+    }
+  }
+}
+
+const ENVIRONMENT_KEYS = new Set([
+  "deploymentBranchPolicy",
+  "secrets",
+  "inherit",
+]);
+const BRANCH_POLICY_KEYS = new Set([
+  "protectedBranches",
+  "custom",
+  "deleteOrphaned",
+  "inherit",
+]);
+const BRANCH_PATTERN_KEYS = new Set(["type", "name"]);
+const ENVIRONMENT_NAME_MAX_LENGTH = 255;
+
+function assertKnownKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  context: string
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      throw new ValidationError(`${context}: unknown key '${key}'`);
+    }
+  }
+}
+
+function validateBranchPatterns(custom: unknown, context: string): void {
+  if (isPlainObject(custom) && custom.$arrayMerge === "merge") {
+    throw new ValidationError(
+      `${context}: custom does not accept $arrayMerge: merge, because a pattern is identified by type and name together. Use append, prepend or replace.`
+    );
+  }
+  const patterns = arrayValues(custom);
+  if (patterns === null || patterns.length === 0) {
+    throw new ValidationError(
+      `${context}: custom must be a non-empty array or $arrayMerge directive`
+    );
+  }
+  const seen = new Set<string>();
+  patterns.forEach((pattern: unknown, i) => {
+    const ctx = `${context}: custom[${i}]`;
+    if (!isPlainObject(pattern)) {
+      throw new ValidationError(`${ctx} must be an object`);
+    }
+    assertKnownKeys(pattern, BRANCH_PATTERN_KEYS, ctx);
+    if (pattern.type !== "branch" && pattern.type !== "tag") {
+      throw new ValidationError(`${ctx}.type must be 'branch' or 'tag'`);
+    }
+    if (typeof pattern.name !== "string" || pattern.name.trim() === "") {
+      throw new ValidationError(`${ctx}.name must be a non-empty string`);
+    }
+    const key = `${pattern.type}\u0000${pattern.name}`;
+    if (seen.has(key)) {
+      throw new ValidationError(
+        `${context}: duplicate pattern ${pattern.type} '${pattern.name}'`
+      );
+    }
+    seen.add(key);
+  });
+}
+
+function validateDeploymentBranchPolicyLayer(
+  policy: unknown,
+  context: string,
+  isRoot: boolean
+): void {
+  const ctx = `${context} deploymentBranchPolicy`;
+  if (policy === false) {
+    if (isRoot) {
+      throw new ValidationError(
+        `${context}: deploymentBranchPolicy: false is not valid at root level. Omit it to let any branch deploy.`
+      );
+    }
+    return;
+  }
+  if (!isPlainObject(policy)) {
+    throw new ValidationError(`${ctx} must be an object`);
+  }
+  assertKnownKeys(
+    policy,
+    BRANCH_POLICY_KEYS,
+    `${context}: deploymentBranchPolicy`
+  );
+
+  if (isRoot) assertNoRootInherit(policy, "deploymentBranchPolicy", context);
+  validateInheritFlag(policy, `${context}: deploymentBranchPolicy`);
+  if (
+    policy.protectedBranches !== undefined &&
+    policy.protectedBranches !== true
+  ) {
+    throw new ValidationError(
+      `${ctx}: protectedBranches must be true. Omit deploymentBranchPolicy to let any branch deploy.`
+    );
+  }
+  if (policy.protectedBranches !== undefined && policy.custom !== undefined) {
+    throw new ValidationError(
+      `${ctx} has both 'protectedBranches: true' and 'custom'. Set only one.`
+    );
+  }
+  if (policy.custom !== undefined) {
+    validateBranchPatterns(policy.custom, ctx);
+  }
+  if (
+    policy.deleteOrphaned !== undefined &&
+    typeof policy.deleteOrphaned !== "boolean"
+  ) {
+    throw new ValidationError(
+      `${context}: deploymentBranchPolicy: deleteOrphaned must be a boolean`
+    );
+  }
+}
+
+/**
+ * A layer sets only some fields, so the options that must go together are
+ * checked on the merged policy.
+ */
+export function validateDeploymentBranchPolicy(
+  policy: DeploymentBranchPolicy,
+  context: string
+): void {
+  const ctx = `${context} deploymentBranchPolicy`;
+  const hasProtected = policy.protectedBranches !== undefined;
+  const hasCustom = policy.custom !== undefined;
+  if (hasProtected && hasCustom) {
+    throw new ValidationError(
+      `${ctx} has both 'protectedBranches: true' and 'custom'. Set inherit: false on the layer that changes the policy kind to drop the inherited one.`
+    );
+  }
+  if (!hasProtected && !hasCustom) {
+    throw new ValidationError(
+      `${ctx} needs exactly one of 'protectedBranches: true' or 'custom'`
+    );
+  }
+  if (hasCustom) {
+    validateBranchPatterns(policy.custom, ctx);
+  }
+  if (policy.deleteOrphaned !== undefined && !hasCustom) {
+    throw new ValidationError(
+      `${context}: deploymentBranchPolicy: deleteOrphaned only applies to a 'custom' policy`
+    );
+  }
+}
+
+function validateEnvironmentSecrets(secrets: unknown, context: string): void {
+  if (!isPlainObject(secrets)) {
+    throw new ValidationError(`${context}: secrets must be an object`);
+  }
+  for (const [name, value] of Object.entries(secrets)) {
+    if (name === "inherit") {
+      throw new ValidationError(
+        `${context}: '${name}' is not supported in environment secrets`
+      );
+    }
+    if (name === "deleteOrphaned") {
+      if (typeof value !== "boolean") {
+        throw new ValidationError(
+          `${context}: secrets.deleteOrphaned must be a boolean`
+        );
+      }
+      continue;
+    }
+    if (value === false) continue;
+    if (!isPlainObject(value)) {
+      throw new ValidationError(
+        `${context}: secret '${name}' must be an object with an 'env' field, or false to opt out`
+      );
+    }
+  }
+}
+
+function validateSettingsEnvironments(
+  settings: RawRepoSettings | RawRootSettings,
+  context: string,
+  rootCtx?: RootSettingsContext
+): void {
+  if (settings.environments === undefined) return;
+
+  if (!isPlainObject(settings.environments)) {
+    throw new ValidationError(`${context}: environments must be an object`);
+  }
+
+  const seenNames = new Map<string, string>();
+  for (const [name, env] of Object.entries(settings.environments)) {
+    if (name === "inherit" || name === "deleteOrphaned") {
+      validateEnvironmentsFlag(name, env, context);
+      continue;
+    }
+    validateEnvironmentName(name, context, seenNames);
+    if (env !== false) {
+      validateEntryInherit(env, "environment", name, context, !rootCtx);
+      validateEnvironmentEntry(
+        env,
+        `${context}: environment '${name}'`,
+        !rootCtx
+      );
+    }
+  }
+}
+
+function validateEnvironmentsFlag(
+  key: string,
+  value: unknown,
+  context: string
+): void {
+  if (typeof value !== "boolean") {
+    throw new ValidationError(
+      `${context}: environments.${key} must be a boolean`
+    );
+  }
+}
+
+function validateEnvironmentName(
+  name: string,
+  context: string,
+  seenNames: Map<string, string>
+): void {
+  if (name.trim() === "") {
+    throw new ValidationError(`${context}: environment name must not be blank`);
+  }
+  if (name.length > ENVIRONMENT_NAME_MAX_LENGTH) {
+    throw new ValidationError(
+      `${context}: environment name '${name.slice(0, 40)}...' exceeds ${ENVIRONMENT_NAME_MAX_LENGTH} characters`
+    );
+  }
+  const firstSpelling = seenNames.get(name.toLowerCase());
+  if (firstSpelling !== undefined) {
+    throw new ValidationError(
+      `${context}: environment '${name}' duplicates '${firstSpelling}'; GitHub environment names ignore case`
+    );
+  }
+  seenNames.set(name.toLowerCase(), name);
+}
+
+function validateEnvironmentEntry(
+  env: unknown,
+  envCtx: string,
+  isRoot: boolean
+): void {
+  if (!isPlainObject(env)) {
+    throw new ValidationError(
+      `${envCtx} must be an object, or false to opt out`
+    );
+  }
+  assertKnownKeys(env, ENVIRONMENT_KEYS, envCtx);
+  if (env.deploymentBranchPolicy !== undefined) {
+    validateDeploymentBranchPolicyLayer(
+      env.deploymentBranchPolicy,
+      envCtx,
+      isRoot
+    );
+  }
+  if (env.secrets !== undefined) {
+    validateEnvironmentSecrets(env.secrets, envCtx);
+  }
+}
+
 export function validateSettings(
   settings: unknown,
   context: string,
@@ -353,6 +758,10 @@ export function validateSettings(
   validateSettingsDeleteOrphaned(settings, context);
   validateSettingsRepo(settings, context, rootCtx);
   validateSettingsCodeScanning(settings, context, rootCtx);
+  validateSettingsActions(settings, context, rootCtx);
+  validateSettingsSecrets(settings, context);
+  validateSettingsCollaborators(settings, context);
+  validateSettingsEnvironments(settings, context, rootCtx);
 }
 
 export function enrichSettingsContext(
@@ -375,5 +784,8 @@ export function enrichSettingsContext(
   }
   if (settings.codeScanning !== undefined && settings.codeScanning !== false) {
     rootCtx.hasCodeScanningSettings = true;
+  }
+  if (settings.actions !== undefined && settings.actions !== false) {
+    rootCtx.hasActionsSettings = true;
   }
 }

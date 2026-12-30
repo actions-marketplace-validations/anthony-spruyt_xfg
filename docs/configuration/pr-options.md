@@ -9,9 +9,10 @@ Configure how PRs are handled after creation.
 | `merge`         | Merge mode: `manual` (leave open), `auto` (merge when checks pass), `force`, `direct`                          | `auto`   |
 | `mergeStrategy` | How to merge: `merge`, `squash`, `rebase`                                                                      | `squash` |
 | `deleteBranch`  | Delete source branch after merge                                                                               | `true`   |
-| `bypassReason`  | Reason for bypassing policies (Azure DevOps only, required for `force`)                                        | -        |
-| `labels`        | Labels to apply to created PRs (GitHub only, more platforms coming)                                            | -        |
+| `bypassReason`  | Reason for bypassing policies (Azure DevOps only, used by `force`). If unset: `Automated config sync via xfg`  | -        |
+| `labels`        | Labels to apply to created PRs (GitHub only)                                                                   | -        |
 | `branch`        | Branch name for sync PRs. Per-repo overrides group, group overrides global. CLI `--branch` flag overrides all. | -        |
+| `ai`            | [AI-generated commit messages and PR descriptions](ai-messages.md). `true` or an options object                | -        |
 
 ## Merge Modes
 
@@ -27,6 +28,7 @@ Configure how PRs are handled after creation.
 Set global defaults, then override per-repo as needed:
 
 ```yaml
+id: pr-options
 files:
   .prettierrc.json:
     content:
@@ -57,6 +59,10 @@ repos:
 Apply labels to PRs automatically:
 
 ```yaml
+id: pr-options
+files:
+  .prettierrc.json:
+    content: { semi: false }
 prOptions:
   labels: ["config-sync", "automated"]
 
@@ -69,19 +75,34 @@ repos:
     prOptions:
       labels: ["critical-config", "urgent"]
 
+  # Add to the global labels
+  - git: git@github.com:org/extra.git
+    prOptions:
+      labels:
+        $arrayMerge: append
+        $values: ["extra"]
+
   # Clear labels for this repo
   - git: git@github.com:org/no-labels.git
     prOptions:
       labels: []
 ```
 
-**Note:** Labels must already exist on the target repository. If a label doesn't exist, the PR creation will fail. Currently supported on GitHub only.
+**Note:** Labels must already exist on the target repository. If a label doesn't exist, the PR creation will fail. GitHub only.
+
+`prOptions` set in a group or repo merges field by field with the options it inherits, and so does an `ai` object inside it (see [AI Messages](ai-messages.md)). Set `inherit: false` inside `prOptions` to drop everything inherited, `ai` included, and use only that layer's own options.
+
+Set `inherit` inside `ai` to drop only the inherited `ai` fields. `inherit` is not allowed in the root `prOptions` or the root `ai`.
 
 ## PR Branch Name
 
 Set a custom branch name for sync PRs:
 
 ```yaml
+id: pr-options
+files:
+  .prettierrc.json:
+    content: { semi: false }
 # Global branch name
 prOptions:
   branch: chore/sync-config
@@ -96,7 +117,7 @@ repos:
       branch: chore/sync-repo-specific
 ```
 
-When `branch` is not set, the branch name is auto-generated from the synced file names (e.g., `chore/sync-prettierrc`). The CLI `--branch` flag overrides all config values.
+When `branch` is not set, the branch is `chore/sync-config`. If the config syncs exactly one file name across all repos, the branch is named after that file instead (`.prettierrc.json` gives `chore/sync-prettierrc`). The CLI `--branch` flag overrides all config values.
 
 ## CLI Override
 
@@ -122,6 +143,10 @@ The `direct` mode pushes changes directly to the default branch without creating
 - Quick config updates where you have direct push permissions
 
 ```yaml
+id: pr-options
+files:
+  .prettierrc.json:
+    content: { semi: false }
 prOptions:
   merge: direct
 

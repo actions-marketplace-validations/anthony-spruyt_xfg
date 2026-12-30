@@ -14,6 +14,7 @@ import type { Logger } from "../shared/logger.js";
 import { generateWorkspaceName } from "../shared/workspace-utils.js";
 import { toErrorMessage } from "../shared/type-guards.js";
 import { resolveGitHubToken } from "../shared/gh-token-utils.js";
+import type { IGitHubHostPolicy } from "../shared/github-host-policy.js";
 import {
   runLifecycleCheck,
   type IRepoLifecycleManager,
@@ -35,6 +36,7 @@ export interface RepoIterationContext {
   processor: IRepositoryProcessor;
   lifecycleManager: IRepoLifecycleManager;
   tokenManager: ReturnType<typeof createTokenManager>;
+  hostPolicy?: IGitHubHostPolicy;
   reportResults: SyncResultEntry[];
   lifecycleReportInputs: LifecycleAction[];
   settingsCollector: ResultsCollector;
@@ -80,7 +82,7 @@ async function runLifecyclePhase(
         token: repo.token,
         repoIndex: repo.index,
         lifecycleManager: ctx.lifecycleManager,
-        repoSettings: ctx.config.settings?.repo,
+        repoSettings: repo.repoConfig.settings?.repo,
       });
 
     for (const line of outputLines) {
@@ -133,6 +135,8 @@ async function runFileSyncPhase(
       executor: ctx.executor,
       prTemplate: ctx.config.prTemplate,
       noDelete: ctx.options.noDelete,
+      noAi: ctx.options.noAi,
+      renderDir: ctx.options.renderDir,
       token: repo.token,
       hasAppCredentials:
         isGitHubRepo(repo.repoInfo) && ctx.tokenManager !== null,
@@ -211,17 +215,25 @@ export async function runSingleRepo(
     join(options.workDir ?? "./tmp", generateWorkspaceName(index))
   );
 
-  const repoToken = isGitHubRepo(repoInfo)
-    ? (
-        await resolveGitHubToken({
-          repoInfo: repoInfo as GitHubRepoInfo,
-          tokenManager: ctx.tokenManager,
-          context: repoName,
-          log: logger,
-          envToken: process.env.GH_TOKEN,
-        })
-      ).token
-    : undefined;
+  let repoToken: string | undefined;
+  try {
+    repoToken = isGitHubRepo(repoInfo)
+      ? (
+          await resolveGitHubToken({
+            repoInfo: repoInfo as GitHubRepoInfo,
+            tokenManager: ctx.tokenManager,
+            context: repoName,
+            log: logger,
+            envToken: process.env.GH_TOKEN,
+            hostPolicy: ctx.hostPolicy,
+          })
+        ).token
+      : undefined;
+  } catch (error) {
+    logger.error(repoNumber, repoName, toErrorMessage(error));
+    pushFailure(ctx.reportResults, repoName, error);
+    return;
+  }
 
   const repo: RepoPhaseParams = {
     repoConfig: effectiveRepoConfig,

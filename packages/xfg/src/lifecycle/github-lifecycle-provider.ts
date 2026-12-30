@@ -3,6 +3,7 @@ import {
   withRetry,
   isPermanentError,
   DEFAULT_PERMANENT_ERROR_PATTERNS,
+  type RetryOptions,
 } from "../shared/retry-utils.js";
 import {
   assertGitHubRepo,
@@ -32,15 +33,20 @@ const REPO_NOT_FOUND_PATTERNS = [
   "404",
 ];
 
+function errorText(error: unknown): string {
+  return (
+    toErrorMessage(error) +
+    ((error instanceof Error
+      ? (error as Error & { stderr?: string }).stderr
+      : undefined) ?? "")
+  );
+}
+
 /**
  * Check if an error indicates repo not found (vs network/auth error).
  */
 function isRepoNotFoundError(error: unknown): boolean {
-  const message =
-    toErrorMessage(error) +
-    ((error instanceof Error
-      ? (error as Error & { stderr?: string }).stderr
-      : undefined) ?? "");
+  const message = errorText(error);
   return REPO_NOT_FOUND_PATTERNS.some((pattern) => message.includes(pattern));
 }
 
@@ -69,6 +75,49 @@ const POST_CREATE_PERMANENT_PATTERNS = [
  * Interval between fork readiness checks (2 seconds).
  */
 const FORK_POLL_INTERVAL_MS = 2_000;
+
+const CREATE_REPO_APP_PERMISSIONS = "Repository creation: Read and write";
+const FORK_REPO_APP_PERMISSIONS =
+  "Repository creation: Read and write, Administration: Read and write and Contents: Read, and be installed on the target account with access to all repositories and on the upstream account with access to the upstream repository";
+
+const APP_PERMISSION_DENIED_PATTERNS = [
+  /\bHTTP\s*403\b/,
+  /not\s*accessible\s*by\s*integration/i,
+];
+
+const GITHUB_RATE_LIMIT_PATTERNS = [
+  /API rate limit/i,
+  /secondary rate limit/i,
+  /abuse detection/i,
+  /too many requests/i,
+  /\b429\b/,
+];
+
+function isInstallationToken(token: string | undefined): boolean {
+  return token?.startsWith("ghs_") ?? false;
+}
+
+// GitHub reports a missing App permission on POST /user/repos as "403 Rate Limit Exceeded".
+function isAppPermissionDenied(error: unknown): boolean {
+  const text = errorText(error);
+  return (
+    APP_PERMISSION_DENIED_PATTERNS.some((p) => p.test(text)) &&
+    !GITHUB_RATE_LIMIT_PATTERNS.some((p) => p.test(text))
+  );
+}
+
+function appPermissionDeniedError(
+  action: string,
+  requiredPermissions: string,
+  error: unknown
+): LifecycleError {
+  return new LifecycleError(
+    `GitHub refused the App installation token while ${action}: ${toErrorMessage(error)}. ` +
+      `The GitHub App needs ${requiredPermissions}. ` +
+      `After changing App permissions, approve them on the installation.`,
+    { cause: error }
+  );
+}
 
 /**
  * GitHub implementation of IRepoLifecycleProvider.
@@ -160,14 +209,13 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
       if (isPermanentError(error)) {
         throw error;
       }
-      // This may cause fork to fail with a misleading error for personal accounts.
       const errMsg = toErrorMessage(error);
       this.log?.debug(
         `Could not determine if '${owner}' is an organization, defaulting to org behavior: ${errMsg}`
       );
       this.log?.warn(
         `Could not verify if '${owner}' is an organization or user account. ` +
-          `If fork fails, check your authentication (gh auth status) and ensure the ` +
+          `If the operation fails, check your authentication (gh auth status) and ensure the ` +
           `target owner is correct.`
       );
       return true;
@@ -176,6 +224,37 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
 
   private assertGitHub(repoInfo: RepoInfo): asserts repoInfo is GitHubRepoInfo {
     assertGitHubRepo(repoInfo, "GitHubLifecycleProvider");
+  }
+
+  private async execRepoCreatingCommand(
+    args: string[],
+    token: string | undefined,
+    permission: { action: string; required: string },
+    retryOptions: Pick<RetryOptions, "permanentErrorPatterns" | "log"> = {}
+  ): Promise<string> {
+    const appPermissionDenied = (error: unknown): boolean =>
+      isInstallationToken(token) && isAppPermissionDenied(error);
+    const tokenEnv = buildTokenEnv(token);
+
+    try {
+      return await withRetry(
+        () => this.executor.exec("gh", args, this.cwd, { env: tokenEnv }),
+        {
+          retries: this.retries,
+          ...retryOptions,
+          abortOn: appPermissionDenied,
+        }
+      );
+    } catch (error) {
+      if (appPermissionDenied(error)) {
+        throw appPermissionDeniedError(
+          permission.action,
+          permission.required,
+          error
+        );
+      }
+      throw error;
+    }
   }
 
   private buildGhApiPrefix(
@@ -215,11 +294,9 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
       );
       return true;
     } catch (error) {
-      // Distinguish "repo not found" from actual errors
       if (isRepoNotFoundError(error)) {
         return false;
       }
-      // Re-throw network/auth errors
       throw error;
     }
   }
@@ -228,12 +305,8 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
     const { repo: repoInfo, settings, token } = params;
     this.assertGitHub(repoInfo);
 
-    const tokenEnv = buildTokenEnv(token);
-    const args: string[] = [
-      "repo",
-      "create",
-      `${repoInfo.owner}/${repoInfo.repo}`,
-    ];
+    const repoSlug = `${repoInfo.owner}/${repoInfo.repo}`;
+    const args: string[] = ["repo", "create", repoSlug];
 
     buildRepoCreateArgs(args, settings);
 
@@ -241,14 +314,11 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
     // This avoids empty repos where HEAD doesn't resolve.
     args.push("--add-readme");
 
-    await withRetry(
-      () => this.executor.exec("gh", args, this.cwd, { env: tokenEnv }),
-      {
-        retries: this.retries,
-      }
-    );
+    await this.execRepoCreatingCommand(args, token, {
+      action: `creating ${repoSlug}`,
+      required: CREATE_REPO_APP_PERMISSIONS,
+    });
 
-    // Rename default branch if requested and it differs from what GitHub created.
     if (settings?.defaultBranch) {
       const {
         tokenEnv: branchTokenEnv,
@@ -256,7 +326,6 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
         apiPath,
       } = this.buildGhApiPrefix(repoInfo, token);
 
-      // Detect the actual default branch name
       const actualBranch = (
         await withRetry(
           () =>
@@ -298,7 +367,6 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
     this.assertGitHub(upstream);
     this.assertGitHub(target);
 
-    // Guard: cannot fork a repo to the same owner
     if (upstream.owner.toLowerCase() === target.owner.toLowerCase()) {
       throw new LifecycleError(
         `Cannot fork ${upstream.owner}/${upstream.repo} to the same owner '${target.owner}'. ` +
@@ -306,14 +374,8 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
       );
     }
 
-    // Determine if target owner is an organization or user
     const isOrg = await this.isOrganization(target.owner, target, token);
 
-    const tokenEnv = buildTokenEnv(token);
-
-    // Build fork command
-    // For orgs: gh repo fork <upstream> --org <target-org> --fork-name <name> --clone=false
-    // For users: gh repo fork <upstream> --fork-name <name> --clone=false
     const forkArgs = ["repo", "fork", `${upstream.owner}/${upstream.repo}`];
 
     if (isOrg) {
@@ -322,12 +384,10 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
 
     forkArgs.push("--fork-name", target.repo, "--clone=false");
 
-    await withRetry(
-      () => this.executor.exec("gh", forkArgs, this.cwd, { env: tokenEnv }),
-      {
-        retries: this.retries,
-      }
-    );
+    await this.execRepoCreatingCommand(forkArgs, token, {
+      action: `forking ${upstream.owner}/${upstream.repo} to ${target.owner}/${target.repo}`,
+      required: FORK_REPO_APP_PERMISSIONS,
+    });
 
     // GitHub forks are async - wait for the fork to be ready for git operations
     await this.waitForForkReady(target, {
@@ -336,7 +396,6 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
       token,
     });
 
-    // Apply settings after fork (visibility, description, etc.)
     if (settings?.visibility || settings?.description) {
       await this.applyRepoSettings(target, settings, token);
     }
@@ -526,10 +585,14 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
     buildRepoCreateArgs(createArgs, settings);
 
     try {
-      await withRetry(
-        () => this.executor.exec("gh", createArgs, this.cwd, { env: tokenEnv }),
+      await this.execRepoCreatingCommand(
+        createArgs,
+        token,
         {
-          retries: this.retries,
+          action: `creating ${repoSlug}`,
+          required: CREATE_REPO_APP_PERMISSIONS,
+        },
+        {
           permanentErrorPatterns: POST_CREATE_PERMANENT_PATTERNS,
           log: this.log
             ? { info: (m: string) => this.log!.info(m) }
@@ -651,7 +714,6 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
       token
     );
 
-    // Get the SHA of the README.md created by --add-readme
     const fileInfo = await withRetry(
       () =>
         this.executor.exec(
@@ -668,7 +730,6 @@ export class GitHubLifecycleProvider implements IRepoLifecycleProvider {
 
     const sha = fileInfo.trim();
 
-    // Delete the README.md to leave the repo clean
     await withRetry(
       () =>
         this.executor.exec(

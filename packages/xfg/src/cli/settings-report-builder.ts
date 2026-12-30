@@ -4,15 +4,15 @@ import {
   type RulesetPlanEntry,
   type LabelsPlanEntry,
   type CodeScanningPlanEntry,
+  type ActionsPlanEntry,
   type VariablesPlanEntry,
+  type CollaboratorsPlanEntry,
+  type SecretsPlanEntry,
+  type EnvironmentsPlanEntry,
   countActions,
   isActiveAction,
 } from "../settings/index.js";
 
-/**
- * Result from processing a repository's settings and rulesets.
- * Used to collect results during settings command execution.
- */
 export interface ProcessorResults {
   repoName: string;
   settingsResult?: {
@@ -35,9 +35,29 @@ export interface ProcessorResults {
       entries?: CodeScanningPlanEntry[];
     };
   };
+  actionsResult?: {
+    planOutput?: {
+      entries?: ActionsPlanEntry[];
+    };
+  };
   variablesResult?: {
     planOutput?: {
       entries?: VariablesPlanEntry[];
+    };
+  };
+  collaboratorsResult?: {
+    planOutput?: {
+      entries?: CollaboratorsPlanEntry[];
+    };
+  };
+  secretsResult?: {
+    planOutput?: {
+      entries?: SecretsPlanEntry[];
+    };
+  };
+  environmentsResult?: {
+    planOutput?: {
+      entries?: EnvironmentsPlanEntry[];
     };
   };
   error?: string;
@@ -52,6 +72,9 @@ export function buildSettingsReport(
     rulesets: { create: 0, update: 0, delete: 0 },
     labels: { create: 0, update: 0, delete: 0 },
     variables: { create: 0, update: 0, delete: 0 },
+    secrets: { create: 0, update: 0, delete: 0 },
+    collaborators: { create: 0, update: 0, delete: 0 },
+    environments: { create: 0, update: 0, delete: 0 },
   };
 
   for (const result of results) {
@@ -61,6 +84,9 @@ export function buildSettingsReport(
       rulesets: [],
       labels: [],
       variables: [],
+      secrets: [],
+      collaborators: [],
+      environments: [],
     };
 
     if (result.settingsResult?.planOutput?.entries) {
@@ -80,6 +106,18 @@ export function buildSettingsReport(
         if (!isActiveAction(entry)) continue;
         repoChanges.settings.push({
           name: `codeScanning.${entry.property}`,
+          action: entry.action,
+          oldValue: entry.oldValue,
+          newValue: entry.newValue ?? null,
+        });
+      }
+    }
+
+    if (result.actionsResult?.planOutput?.entries) {
+      for (const entry of result.actionsResult.planOutput.entries) {
+        if (!isActiveAction(entry)) continue;
+        repoChanges.settings.push({
+          name: `actions.${entry.property}`,
           action: entry.action,
           oldValue: entry.oldValue,
           newValue: entry.newValue ?? null,
@@ -140,6 +178,34 @@ export function buildSettingsReport(
       totals.variables.create += counts.create;
       totals.variables.update += counts.update;
       totals.variables.delete += counts.delete;
+    }
+
+    if (result.secretsResult?.planOutput?.entries) {
+      for (const entry of result.secretsResult.planOutput.entries) {
+        repoChanges.secrets!.push({ ...entry });
+      }
+      const counts = countActions(repoChanges.secrets!);
+      totals.secrets.create += counts.create;
+      totals.secrets.update += counts.update;
+      totals.secrets.delete += counts.delete;
+    }
+
+    if (result.collaboratorsResult?.planOutput?.entries) {
+      for (const entry of result.collaboratorsResult.planOutput.entries) {
+        if (entry.action === "unchanged") continue;
+        repoChanges.collaborators!.push({
+          name: entry.name,
+          action: entry.action,
+        });
+      }
+      const counts = countActions(repoChanges.collaborators!);
+      totals.collaborators.create += counts.create;
+      totals.collaborators.delete += counts.delete;
+    }
+
+    for (const entry of result.environmentsResult?.planOutput?.entries ?? []) {
+      repoChanges.environments!.push(entry);
+      totals.environments[entry.action]++;
     }
 
     if (result.error) {

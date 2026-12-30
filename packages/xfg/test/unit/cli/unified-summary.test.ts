@@ -1,14 +1,24 @@
-// test/unit/unified-summary.test.ts
 import { test, describe, beforeEach, afterEach } from "node:test";
 import { strict as assert } from "node:assert";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   formatUnifiedSummaryMarkdown,
   writeUnifiedSummary,
 } from "../../../src/cli/unified-summary.js";
-import { renderSyncLines } from "../../../src/output/sync-report.js";
+import {
+  renderSyncLines,
+  SUMMARY_DIFF_LINE_LIMIT,
+  SUMMARY_LINE_MAX_CHARS,
+} from "../../../src/output/sync-report.js";
+import { STEP_SUMMARY_MAX_BYTES } from "../../../src/output/github-summary.js";
 import type { LifecycleReport } from "../../../src/output/lifecycle-report.js";
 import type { SyncReport } from "../../../src/output/sync-report.js";
 import type { SettingsReport } from "../../../src/output/settings-report.js";
@@ -132,6 +142,85 @@ describe("formatUnifiedSummaryMarkdown", () => {
     assert.ok(markdown.includes("**Applied: 2 files (1 created, 1 updated)**"));
   });
 
+  test("keeps sync diff lines containing code fences inside the diff block", () => {
+    const sync: SyncReport = {
+      repos: [
+        {
+          repoName: "org/repo",
+          files: [
+            {
+              path: "README.md",
+              action: "update",
+              diffLines: ["@@ -1,3 +1,3 @@", " ```", "-old", "+new", " ```"],
+            },
+          ],
+        },
+      ],
+      totals: { files: { create: 0, update: 1, delete: 0 } },
+    };
+    const markdown = formatUnifiedSummaryMarkdown({ sync, dryRun: true });
+
+    assert.ok(markdown.includes("````diff\n! README.md\n@@"));
+    assert.ok(markdown.includes("+new\n ```\n````\n"));
+  });
+
+  test("keeps lifecycle, sync, and settings content intact in one block", () => {
+    const lifecycle: LifecycleReport = {
+      actions: [
+        {
+          repoName: "org/repo",
+          action: "created",
+          settings: { description: "a\n```" },
+        },
+      ],
+      totals: { created: 1, forked: 0, migrated: 0, existed: 0 },
+    };
+    const sync: SyncReport = {
+      repos: [
+        {
+          repoName: "org/repo",
+          files: [
+            {
+              path: "README.md",
+              action: "update",
+              diffLines: ["@@ -1,1 +1,1 @@", " ```"],
+            },
+          ],
+        },
+      ],
+      totals: { files: { create: 0, update: 1, delete: 0 } },
+    };
+    const settings: SettingsReport = {
+      ...emptySettings(),
+      repos: [
+        {
+          repoName: "org/repo",
+          settings: [],
+          rulesets: [],
+          labels: [
+            {
+              name: "bug",
+              action: "create",
+              config: { color: "d73a4a", description: "b\n```" },
+            },
+          ],
+        },
+      ],
+    };
+    const markdown = formatUnifiedSummaryMarkdown({
+      lifecycle,
+      sync,
+      settings,
+      dryRun: true,
+    });
+
+    assert.ok(
+      markdown.includes('````diff\n+ CREATE\n+   description: "a\\n```"\n')
+    );
+    assert.ok(markdown.includes(' ```\n\n+ label "bug"'));
+    assert.ok(markdown.includes('+   description: "b\\n```"\n````\n'));
+  });
+
   test("renders combined lifecycle + sync for same repo", () => {
     const lifecycle: LifecycleReport = {
       actions: [
@@ -159,7 +248,6 @@ describe("formatUnifiedSummaryMarkdown", () => {
       dryRun: false,
     });
 
-    // Should be one section for the repo
     const headerMatches = markdown.match(/### org\/new-repo/g);
     assert.equal(headerMatches?.length, 1, "should have one header per repo");
     assert.ok(markdown.includes("+ CREATE"));
@@ -197,18 +285,15 @@ describe("formatUnifiedSummaryMarkdown", () => {
       dryRun: false,
     });
 
-    // Extract lines inside the diff block
     const diffMatch = markdown.match(/```diff\n([\s\S]*?)```/);
     assert.ok(diffMatch, "should have a diff block");
     const diffContent = diffMatch![1];
     const lines = diffContent.split("\n");
 
-    // Find the lifecycle line and the sync line
     const visibilityIdx = lines.findIndex((l) => l.includes("visibility"));
     const fileIdx = lines.findIndex((l) => l.includes(".github/ci.yml"));
     assert.ok(visibilityIdx >= 0, "should have lifecycle visibility line");
     assert.ok(fileIdx >= 0, "should have sync file line");
-    // There should be a blank line between them
     assert.equal(
       lines[visibilityIdx + 1],
       "",
@@ -427,10 +512,6 @@ describe("formatUnifiedSummaryMarkdown", () => {
     assert.ok(markdown.includes("! file-b.txt"));
   });
 
-  // =========================================================================
-  // Settings-only tests
-  // =========================================================================
-
   test("renders settings-only changes (add setting)", () => {
     const settings: SettingsReport = {
       repos: [
@@ -616,10 +697,6 @@ describe("formatUnifiedSummaryMarkdown", () => {
     assert.ok(markdown.includes("Error: API rate limited"));
   });
 
-  // =========================================================================
-  // Combined lifecycle + sync + settings tests
-  // =========================================================================
-
   test("renders all three report types for same repo", () => {
     const lifecycle: LifecycleReport = {
       actions: [
@@ -669,16 +746,13 @@ describe("formatUnifiedSummaryMarkdown", () => {
       dryRun: false,
     });
 
-    // Single repo header
     const headerMatches = markdown.match(/### org\/repo/g);
     assert.equal(headerMatches?.length, 1);
 
-    // All sections present
     assert.ok(markdown.includes("+ CREATE"));
     assert.ok(markdown.includes("+ .github/ci.yml"));
     assert.ok(markdown.includes('+ description: "My repo"'));
 
-    // Combined summary
     assert.ok(
       markdown.includes("1 repo (1 created)"),
       "should include repo count"
@@ -727,18 +801,15 @@ describe("formatUnifiedSummaryMarkdown", () => {
       dryRun: false,
     });
 
-    // Extract lines inside the diff block
     const diffMatch = markdown.match(/```diff\n([\s\S]*?)```/);
     assert.ok(diffMatch, "should have a diff block");
     const diffContent = diffMatch![1];
     const lines = diffContent.split("\n");
 
-    // Find the sync file line and the settings line
     const fileIdx = lines.findIndex((l) => l.includes(".github/ci.yml"));
     const settingIdx = lines.findIndex((l) => l.includes("visibility"));
     assert.ok(fileIdx >= 0, "should have sync file line");
     assert.ok(settingIdx >= 0, "should have settings line");
-    // There should be a blank line between them
     assert.equal(
       lines[fileIdx + 1],
       "",
@@ -808,10 +879,6 @@ describe("formatUnifiedSummaryMarkdown", () => {
       markdown.includes("**Applied: 2 rulesets (1 created, 1 deleted)**")
     );
   });
-
-  // =========================================================================
-  // Labels tests
-  // =========================================================================
 
   test("renders label create with config (color + description)", () => {
     const settings: SettingsReport = {
@@ -1090,9 +1157,67 @@ describe("formatUnifiedSummaryMarkdown", () => {
       dryRun: false,
     });
 
-    // Should not return empty string since there are label changes
     assert.ok(markdown.length > 0, "should detect labels as changes");
     assert.ok(markdown.includes("### org/repo"));
+  });
+
+  test("renders variables-only apply with names and totals", () => {
+    const settings: SettingsReport = {
+      repos: [
+        {
+          repoName: "org/repo",
+          settings: [],
+          rulesets: [],
+          labels: [],
+          variables: [
+            { name: "NEW_VAR", action: "create", newValue: "a" },
+            { name: "UPD_VAR", action: "update", oldValue: "b", newValue: "c" },
+            { name: "OLD_VAR", action: "delete" },
+          ],
+        },
+      ],
+      totals: {
+        ...emptySettings().totals,
+        variables: { create: 1, update: 1, delete: 1 },
+      },
+    };
+    const markdown = formatUnifiedSummaryMarkdown({
+      settings,
+      dryRun: false,
+    });
+
+    assert.ok(markdown.includes("## xfg Apply"), markdown);
+    assert.ok(markdown.includes('+ variable "NEW_VAR"'), markdown);
+    assert.ok(markdown.includes('! variable "UPD_VAR"'), markdown);
+    assert.ok(markdown.includes('- variable "OLD_VAR"'), markdown);
+    assert.ok(
+      markdown.includes(
+        "**Applied: 3 variables (1 created, 1 updated, 1 deleted)**"
+      ),
+      markdown
+    );
+  });
+
+  test("keeps every settings entry that shares a display name", () => {
+    const repo = (secret: string) => ({
+      repoName: "org/app",
+      settings: [],
+      rulesets: [],
+      labels: [],
+      secrets: [{ name: secret, action: "create" as const }],
+    });
+    const settings: SettingsReport = {
+      repos: [repo("FROM_GITHUB_COM"), repo("FROM_GHE")],
+      totals: {
+        ...emptySettings().totals,
+        secrets: { create: 2, update: 0, delete: 0 },
+      },
+    };
+    const markdown = formatUnifiedSummaryMarkdown({ settings, dryRun: true });
+
+    assert.equal(markdown.split("### org/app").length - 1, 1, markdown);
+    assert.ok(markdown.includes('+ secret "FROM_GITHUB_COM"'), markdown);
+    assert.ok(markdown.includes('+ secret "FROM_GHE"'), markdown);
   });
 
   test("returns empty when settings has no changes", () => {
@@ -1104,7 +1229,79 @@ describe("formatUnifiedSummaryMarkdown", () => {
   });
 });
 
+describe("formatUnifiedSummaryMarkdown byte budget", () => {
+  test("keeps the totals and cuts diffs to fit", () => {
+    const diffLines = Array.from({ length: 400 }, (_, i) => `+ line ${i}`);
+    const sync: SyncReport = {
+      repos: Array.from({ length: 10 }, (_, i) => ({
+        repoName: `org/repo-${i}`,
+        files: [{ path: "a.txt", action: "update" as const, diffLines }],
+      })),
+      totals: { files: { create: 0, update: 10, delete: 0 } },
+    };
+
+    const markdown = formatUnifiedSummaryMarkdown(
+      { sync, dryRun: true },
+      20_000
+    );
+
+    assert.ok(Buffer.byteLength(markdown) <= 20_000);
+    assert.ok(markdown.startsWith("## xfg Plan"));
+    assert.ok(markdown.endsWith("**Plan: 10 files (10 to update)**"));
+    assert.ok(markdown.includes("more repos not shown"));
+  });
+});
+
 describe("renderSyncLines with diffLines", () => {
+  test("cuts very long lines so small files after them still show", () => {
+    const result = renderSyncLines({
+      repoName: "org/repo",
+      files: [
+        {
+          path: "min.json",
+          action: "update",
+          diffLines: ["+" + "x".repeat(50_000)],
+        },
+        { path: "small.txt", action: "update", diffLines: ["+ok"] },
+      ],
+    });
+
+    assert.ok(result[1].length <= SUMMARY_LINE_MAX_CHARS + 1);
+    assert.ok(result[1].endsWith("…"));
+    assert.ok(result.includes("+ok"));
+  });
+
+  test("caps diff lines per file and says how many were left out", () => {
+    const diffLines = Array.from(
+      { length: SUMMARY_DIFF_LINE_LIMIT + 5 },
+      (_, i) => `+${i}`
+    );
+    const result = renderSyncLines({
+      repoName: "org/repo",
+      files: [{ path: "big.txt", action: "update", diffLines }],
+    });
+
+    assert.equal(result.length, SUMMARY_DIFF_LINE_LIMIT + 2);
+    assert.equal(
+      result[SUMMARY_DIFF_LINE_LIMIT],
+      `+${SUMMARY_DIFF_LINE_LIMIT - 1}`
+    );
+    assert.equal(result.at(-1), "... 5 more lines not shown");
+  });
+
+  test("does not add a note when the diff fits", () => {
+    const diffLines = Array.from(
+      { length: SUMMARY_DIFF_LINE_LIMIT },
+      (_, i) => `+${i}`
+    );
+    const result = renderSyncLines({
+      repoName: "org/repo",
+      files: [{ path: "big.txt", action: "update", diffLines }],
+    });
+
+    assert.equal(result.length, SUMMARY_DIFF_LINE_LIMIT + 1);
+  });
+
   test("appends diff lines after file path for updates", () => {
     const result = renderSyncLines({
       repoName: "org/repo",
@@ -1175,15 +1372,15 @@ describe("renderSyncLines with diffLines", () => {
 });
 
 describe("writeUnifiedSummary", () => {
+  let tempDir: string;
   let tempFile: string;
   beforeEach(() => {
-    tempFile = join(tmpdir(), `unified-summary-test-${Date.now()}.md`);
+    tempDir = mkdtempSync(join(tmpdir(), "unified-summary-test-"));
+    tempFile = join(tempDir, "summary.md");
   });
 
   afterEach(() => {
-    if (existsSync(tempFile)) {
-      unlinkSync(tempFile);
-    }
+    rmSync(tempDir, { recursive: true, force: true });
   });
 
   test("writes markdown to summaryPath", () => {
@@ -1204,6 +1401,45 @@ describe("writeUnifiedSummary", () => {
     assert.ok(content.includes("xfg Apply"));
   });
 
+  test("fits in the room left in the summary file and keeps the totals", () => {
+    writeFileSync(tempFile, "e".repeat(STEP_SUMMARY_MAX_BYTES - 5000));
+    const diffLines = Array.from({ length: 400 }, (_, i) => `+ line ${i}`);
+
+    writeUnifiedSummary({
+      sync: {
+        repos: [
+          {
+            repoName: "org/repo",
+            files: [{ path: "a.txt", action: "update", diffLines }],
+          },
+        ],
+        totals: { files: { create: 0, update: 1, delete: 0 } },
+      },
+      dryRun: true,
+      summaryPath: tempFile,
+    });
+
+    const content = readFileSync(tempFile, "utf-8");
+    assert.ok(Buffer.byteLength(content) <= STEP_SUMMARY_MAX_BYTES);
+    assert.ok(content.includes("**Plan: 1 file (1 to update)**"));
+  });
+
+  test("logs instead of throwing when the summary path is unusable", () => {
+    const debugMessages: string[] = [];
+
+    writeUnifiedSummary({
+      lifecycle: {
+        actions: [{ repoName: "org/repo", action: "created" }],
+        totals: { created: 1, forked: 0, migrated: 0, existed: 0 },
+      },
+      dryRun: false,
+      summaryPath: join(tempDir, "x".repeat(300)),
+      log: { debug: (msg) => debugMessages.push(msg) },
+    });
+
+    assert.equal(debugMessages.length, 1);
+  });
+
   test("no-ops when summaryPath not set", () => {
     writeUnifiedSummary({
       lifecycle: emptyLifecycle(),
@@ -1221,6 +1457,6 @@ describe("writeUnifiedSummary", () => {
       dryRun: false,
       summaryPath: tempFile,
     });
-    assert.ok(!existsSync(tempFile));
+    assert.equal(readFileSync(tempFile, "utf-8"), "");
   });
 });

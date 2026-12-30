@@ -13,6 +13,8 @@ import {
   writeConfig,
   resetTestRepo,
   waitForCommitVerified,
+  waitForFileDeleted,
+  waitForFileVisible,
   waitForPrVisible,
   withTestRetry,
 } from "./test-helpers.js";
@@ -198,6 +200,11 @@ repos:
       xfgEnv
     );
     console.log(dryRunOutput);
+    assert.ok(
+      !dryRunOutput.includes("to update") &&
+        !dryRunOutput.includes("to create"),
+      `Second run should report no ruleset changes, got: ${dryRunOutput}`
+    );
   });
 
   test("deleteOrphaned removes orphan files", async () => {
@@ -222,7 +229,8 @@ repos:
     );
 
     await exec(`node dist/cli.js sync --config ${config1}`, xfgEnv);
-    await new Promise((resolve) => setTimeout(resolve, 3000));
+    await waitForFileVisible(testRepo, "app-orphan-test.json");
+    await waitForFileVisible(testRepo, "app-keep-test.json");
 
     const config2 = writeConfig(
       tmpDir,
@@ -241,6 +249,8 @@ repos:
     );
 
     await exec(`node dist/cli.js sync --config ${config2}`, xfgEnv);
+    await waitForFileDeleted(testRepo, "app-orphan-test.json");
+    await waitForFileVisible(testRepo, "app-keep-test.json");
   });
 });
 
@@ -263,7 +273,6 @@ describe("GitHub App Repo Settings Test", { skip: SKIP_TESTS }, () => {
   });
 
   test("repo settings with GitHub App token is idempotent", async () => {
-    // Reset repo settings to defaults
     const fields = Object.entries(GITHUB_DEFAULTS)
       .map(([k, v]) => `-F ${k}=${v}`)
       .join(" ");
@@ -289,13 +298,117 @@ repos:
 
     await exec(`node dist/cli.js sync --config ${configPath}`, xfgEnv);
 
-    const secondOutput = await exec(
-      `node dist/cli.js sync --config ${configPath}`,
-      xfgEnv
+    // Repo settings reads are eventually consistent, so an immediate rerun can plan a stale diff
+    await withTestRetry(
+      async () => {
+        const output = await exec(
+          `node dist/cli.js sync --config ${configPath}`,
+          xfgEnv
+        );
+        assert.ok(
+          output.includes("No changes needed") ||
+            output.includes("0 to add, 0 to change"),
+          `expected idempotent sync to report no changes; got:\n${output}`
+        );
+      },
+      {
+        description: "idempotent sync reports no changes",
+        retries: 5,
+        baseDelayMs: 3000,
+      }
     );
-    assert.ok(
-      secondOutput.includes("No changes needed") ||
-        secondOutput.includes("0 to add, 0 to change")
+  });
+});
+
+describe("GitHub App Secrets Test", { skip: SKIP_TESTS }, () => {
+  let secretsRepoName: string;
+  let secretsTestRepo: string;
+  let secretsTmpDir: string;
+
+  const secretsEnv = {
+    cwd: projectRoot,
+    env: {
+      ...xfgEnv.env,
+      GITHUB_TOKEN: undefined,
+      XFG_TEST_SECRET_VALUE: "integration-test-secret",
+    },
+  };
+
+  async function getSecretNames(): Promise<string[]> {
+    const output = await execWithRetry(
+      `gh api repos/${secretsTestRepo}/actions/secrets --jq '[.secrets[].name]'`
+    );
+    return JSON.parse(output) as string[];
+  }
+
+  before(async () => {
+    secretsTmpDir = join(tmpdir(), `xfg-app-secrets-test-${Date.now()}`);
+    mkdirSync(secretsTmpDir, { recursive: true });
+    secretsRepoName = generateRepoName("app-secrets");
+    secretsTestRepo = `${OWNER}/${secretsRepoName}`;
+    await createRepo(OWNER, secretsRepoName);
+  });
+
+  after(async () => {
+    await deleteRepo(OWNER, secretsRepoName);
+    rmSync(secretsTmpDir, { recursive: true, force: true });
+  });
+
+  test("secrets sync creates and deletes secrets with GitHub App credentials", async () => {
+    const createConfig = writeConfig(
+      secretsTmpDir,
+      `id: integration-test-github-app-secrets
+settings:
+  secrets:
+    XFG_APP_SECRET:
+      env: XFG_TEST_SECRET_VALUE
+repos:
+  - git: https://github.com/${secretsTestRepo}.git
+`
+    );
+
+    const output = await exec(
+      `node dist/cli.js secrets sync --config ${createConfig}`,
+      secretsEnv
+    );
+    console.log(output);
+
+    await withTestRetry(
+      async () => {
+        const names = await getSecretNames();
+        assert.ok(
+          names.includes("XFG_APP_SECRET"),
+          "XFG_APP_SECRET should exist"
+        );
+      },
+      { description: "App-created secret visible" }
+    );
+
+    const deleteConfig = writeConfig(
+      secretsTmpDir,
+      `id: integration-test-github-app-secrets
+settings:
+  secrets:
+    deleteOrphaned: true
+repos:
+  - git: https://github.com/${secretsTestRepo}.git
+`
+    );
+
+    await exec(
+      `node dist/cli.js secrets sync --config ${deleteConfig}`,
+      secretsEnv
+    );
+
+    await withTestRetry(
+      async () => {
+        const names = await getSecretNames();
+        assert.ok(
+          !names.includes("XFG_APP_SECRET"),
+          "XFG_APP_SECRET should be deleted as orphaned"
+        );
+      },
+      { description: "App-deleted secret gone" }
     );
   });
 });
@@ -666,7 +779,6 @@ describe("GitHub App Signed Refs Test", { skip: SKIP_TESTS }, () => {
   beforeEach(async () => {
     await resetTestRepo(signedTestRepo);
 
-    // Apply required_signatures ruleset via PAT
     const rulesetConfig = writeConfig(
       signedTmpDir,
       `id: integration-test-signed-refs

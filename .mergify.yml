@@ -11,59 +11,7 @@ queue_rules:
     merge_conditions:
       - "-draft"
       - "check-success = summary / Check Results"
-      - or:
-          - "#approved-reviews-by >= 1"
-          - and:
-              - "label=autorelease: pending"
-              - "author = repo-operator-release-bot[bot]"
-priority_rules:
-  - name: "revert PRs"
-    conditions:
-      - "label = agent/revert"
-    priority: "high"
-    allow_checks_interruption: true
-  - name: "emergency merge"
-    conditions:
-      - "label = emergency/merge"
-    priority: "high"
-    allow_checks_interruption: true
 pull_request_rules:
-  - name: "auto-merge approved PRs"
-    conditions:
-      - "#approved-reviews-by >= 1"
-      - "-label = blocked"
-      - "-draft"
-      - "-merged"
-    actions:
-      queue: {}
-  - name: "auto-merge revert PRs"
-    conditions:
-      - "label = agent/revert"
-      - "author~=.*\\[bot\\]$"
-      - "-label = blocked"
-      - "-merged"
-    actions:
-      queue: {}
-  - name: "auto-merge release-please PRs"
-    conditions:
-      - "label=autorelease: pending"
-      - "author = repo-operator-release-bot[bot]"
-      - "head~=^release-please--branches--"
-      - "files~=^\\.release-please-manifest\\.json$"
-      - "-label = blocked"
-      - "-draft"
-      - "-merged"
-    actions:
-      queue: {}
-  - name: "emergency merge (break glass)"
-    conditions:
-      - "label = emergency/merge"
-      - "author = anthony-spruyt"
-      - "-label = blocked"
-      - "-draft"
-      - "-merged"
-    actions:
-      queue: {}
   - name: "cleanup labels on close"
     conditions:
       - "closed"
@@ -74,39 +22,53 @@ pull_request_rules:
           - "agent/triage"
           - "agent/fixing"
           - "agent/fixable"
-          - "agent/needs-review"
+          - "agent/needs-human-review"
+          - "agent/needs-triage"
+  - name: "dismiss stale approvals on Renovate PRs"
+    conditions:
+      - "author = renovate[bot]"
+    actions:
+      dismiss_reviews:
+        approved: true
+        changes_requested: false
 merge_protections:
-  - name: "default"
+  - name: "approval"
     if:
       - "base = main"
-      - "-label = agent/revert"
-      - "-label = emergency/merge"
-      - "-label=autorelease: pending"
     success_conditions:
       - "#approved-reviews-by >= 1"
-  - name: "release-please"
+  - name: "outsider"
     if:
       - "base = main"
-      - "label=autorelease: pending"
+      - "-author = anthony-spruyt"
+      - "-author = spruyt-labs-bot"
+      - "-author = skynet-rw[bot]"
+      - "-author = skynet-r[bot]"
+      - "-author = renovate[bot]"
+      - "-author = repo-operator-release-bot[bot]"
+      - "-author = repo-operator[bot]"
+    success_conditions:
+      - "approved-reviews-by = anthony-spruyt"
+  - name: "gate-files"
+    if:
+      - "base = main"
+      - "files~=^(\\.github/|\\.mergify\\.yml$|renovate\\.json$|renovate-overrides\\.json5$|(.*/)?metadata\\.yaml$|release-please-config\\.json$)"
     success_conditions:
       - or:
-          - "author = repo-operator-release-bot[bot]"
-          - "author = xfg-release-bot[bot]"
-      - "head~=^release-please--branches--"
-      - "files~=^\\.release-please-manifest\\.json$"
-  - name: "revert-approved"
-    if:
-      - "base = main"
-      - "label = agent/revert"
-    success_conditions:
-      - "author~=.*\\[bot\\]$"
-  - name: "emergency-merge"
-    if:
-      - "base = main"
-      - "label = emergency/merge"
-    success_conditions:
-      - "author = anthony-spruyt"
+          - "approved-reviews-by = anthony-spruyt"
+          - and:
+              - "author = renovate[bot]"
+              - "-commits[*].author~=^(?!renovate\\[bot\\]$)"
+              - "-commits[*].email_author~=^(?!29139614\\+renovate\\[bot\\]@users\\.noreply\\.github\\.com$)"
+              - "-commits[*].email_committer~=^(?!noreply@github\\.com$)"
+              - "#commits-unverified = 0"
+          - and:
+              - "author = anthony-spruyt"
+              - "-commits[*].email_author~=^(?!(aspruyt@hotmail\\.co\\.uk|99536297\\+anthony-spruyt@users\\.noreply\\.github\\.com)$)"
+              - "-commits[*].email_committer~=^(?!(aspruyt@hotmail\\.co\\.uk|99536297\\+anthony-spruyt@users\\.noreply\\.github\\.com|noreply@github\\.com)$)"
+              - "#commits-unverified = 0"
 merge_protections_settings:
   reporting_method: "check-runs"
   auto_merge_conditions:
-    - "-author = xfg-release-bot[bot]"
+    - "-label = blocked"
+    - "-label = agent/needs-human-review"

@@ -1,6 +1,8 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/SchemaStore/schemastore/master/src/schemas/json/pre-commit-config.json
 
 fail_fast: false
+default_language_version:
+  node: "system"
 repos:
   - repo: "https://github.com/adrienverge/yamllint"
     rev: "v1.38.0"
@@ -19,7 +21,7 @@ repos:
       - id: "end-of-file-fixer"
       - id: "mixed-line-ending"
   - repo: "https://github.com/sirosen/texthooks"
-    rev: "0.7.1"
+    rev: "1.0.0"
     hooks:
       - id: "fix-smartquotes"
       - id: "fix-ligatures"
@@ -38,18 +40,21 @@ repos:
     rev: "v3.12.0-2"
     hooks:
       - id: "shfmt"
-  - repo: "https://github.com/hukkin/mdformat"
-    rev: "1.0.0"
-    hooks:
-      - id: "mdformat"
-        additional_dependencies:
-          - "mdformat-gfm"
-          - "mdformat-frontmatter"
-          - "mdformat-admon"
   - repo: "https://github.com/igorshubovych/markdownlint-cli"
-    rev: "v0.49.1"
+    rev: "v0.50.1"
     hooks:
       - id: "markdownlint"
+        args:
+          - "--fix"
+        exclude: "(^|/)(\\.angular|\\.git|\\.jekyll-cache|\\.mypy_cache|\\.nx|\\.output|\\.parcel-cache|\\.pnpm-store|\\.pytest_cache|\\.rbenv|\\.sf|\\.sfdx|\\.terraform|\\.terragrunt-cache|\\.turbo|\\.venv|\\.wireit|\\.worktrees|__pycache__|coverage|dist|node_modules|plans|site|tmp|worktrees)/|^\\.yarn/cache/|CLAUDE\\.md$|CHANGELOG\\.md$|^\\.claude/"
+  - repo: "local"
+    hooks:
+      - id: "xfg-managed"
+        name: "Block changes to files synced by repo-operator"
+        entry: "bash .claude/xfg-managed.sh staged"
+        language: "system"
+        pass_filenames: false
+        always_run: true
   - repo: "https://github.com/rhysd/actionlint"
     rev: "v1.7.12"
     hooks:

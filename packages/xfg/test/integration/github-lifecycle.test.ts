@@ -63,7 +63,6 @@ repos:
     );
     console.log(output);
 
-    // Verify repo was created
     assert.ok(
       await repoExists(OWNER, repoName),
       `Repo ${repoName} should exist after sync`
@@ -114,16 +113,19 @@ repos:
     );
     console.log(output);
 
-    // Verify repo was created
     assert.ok(
       await repoExists(OWNER, repoName),
       `Repo ${repoName} should exist after sync`
     );
 
-    // Verify it's a fork of the source
-    assert.ok(
-      await isForkedFrom(OWNER, repoName, FORK_SOURCE),
-      `Repo ${repoName} should be a fork of ${FORK_SOURCE}`
+    await withTestRetry(
+      async () => {
+        assert.ok(
+          await isForkedFrom(OWNER, repoName, FORK_SOURCE),
+          `Repo ${repoName} should be a fork of ${FORK_SOURCE}`
+        );
+      },
+      { description: "verify fork parent", retries: 5, baseDelayMs: 3000 }
     );
 
     console.log("  Fork lifecycle test passed");
@@ -131,7 +133,7 @@ repos:
 
   test("create dry-run: shows CREATE but doesn't actually create repo", async () => {
     const repoName = generateRepoName();
-    // Do NOT add to reposToDelete — repo should not exist
+    reposToDelete.push(repoName);
 
     const configPath = writeConfig(
       tmpDir,
@@ -152,13 +154,11 @@ repos:
     );
     console.log(output);
 
-    // Verify output shows CREATE
     assert.ok(
       output.includes("CREATE"),
       "Dry-run output should include CREATE"
     );
 
-    // Verify repo was NOT actually created
     assert.ok(
       !(await repoExistsNoRetry(OWNER, repoName)),
       `Repo ${repoName} should NOT exist after dry-run`
@@ -190,25 +190,21 @@ repos:
       console.log(
         `\nMigrating from ADO to ${OWNER}/${repoName} via xfg sync...`
       );
-      // Note: exec() here uses controlled test constants (repoName from randomBytes,
-      // configPath from tmpDir), not user input. This is the standard integration test pattern.
       const output = await exec(
         `node dist/cli.js sync --config ${configPath} --merge direct`,
         { cwd: projectRoot }
       );
       console.log(output);
 
-      // Verify repo was created
       assert.ok(
         await repoExists(OWNER, repoName),
         `Repo ${repoName} should exist after migrate`
       );
 
-      // Verify it's NOT a fork (migrated repos are standalone)
-      assert.ok(
-        !(await isForkedFrom(OWNER, repoName, "aspruyt/fxg-test")),
-        `Repo ${repoName} should not be a fork`
+      const isFork = await execWithRetry(
+        `gh api repos/${OWNER}/${repoName} --jq '.fork'`
       );
+      assert.equal(isFork, "false", `Repo ${repoName} should not be a fork`);
 
       console.log("  Migrate lifecycle test passed");
     }
@@ -242,7 +238,6 @@ repos:
     );
     console.log(output);
 
-    // Verify repo was created
     assert.ok(
       await repoExists(OWNER, repoName),
       `Repo ${repoName} should exist after sync`
@@ -263,6 +258,68 @@ repos:
     );
 
     console.log("  Create with settings test passed");
+  });
+
+  test("create with per-repo settings: description from the repo entry is applied", async () => {
+    const repoName = generateRepoName();
+    reposToDelete.push(repoName);
+
+    const configPath = writeConfig(
+      tmpDir,
+      `id: lifecycle-create-repo-settings-test
+files:
+  lifecycle-test.json:
+    content:
+      created: true
+repos:
+  - git: https://github.com/${OWNER}/${repoName}.git
+    settings:
+      repo:
+        description: "Created by xfg per-repo lifecycle test"
+`
+    );
+
+    console.log(
+      `\nCreating repo ${OWNER}/${repoName} with per-repo settings via xfg sync...`
+    );
+    const output = await exec(
+      `node dist/cli.js sync --config ${configPath} --merge direct`,
+      { cwd: projectRoot }
+    );
+    console.log(output);
+
+    const outputLines = output.split("\n");
+    const createIndex = outputLines.findIndex((line) =>
+      line.includes(`CREATE ${OWNER}/${repoName}`)
+    );
+    assert.ok(createIndex >= 0, "Sync output should include the CREATE line");
+    assert.ok(
+      outputLines[createIndex + 1]?.includes(
+        'description: "Created by xfg per-repo lifecycle test"'
+      ),
+      "Lifecycle CREATE block should report the per-repo description"
+    );
+
+    assert.ok(
+      await repoExists(OWNER, repoName),
+      `Repo ${repoName} should exist after sync`
+    );
+
+    await withTestRetry(
+      async () => {
+        const description = await execWithRetry(
+          `gh api repos/${OWNER}/${repoName} --jq '.description'`
+        );
+        assert.equal(
+          description,
+          "Created by xfg per-repo lifecycle test",
+          "Repo description should come from the repo entry"
+        );
+      },
+      { description: "description applied", retries: 5, baseDelayMs: 3000 }
+    );
+
+    console.log("  Create with per-repo settings test passed");
   });
 
   test("create with defaultBranch: renames default branch to desired name", async () => {
@@ -287,8 +344,6 @@ repos:
     console.log(
       `\nCreating repo ${OWNER}/${repoName} with defaultBranch: develop via xfg sync...`
     );
-    // Note: uses controlled test constants (repoName from randomBytes,
-    // configPath from tmpDir), not user input. Standard integration test pattern.
     const output = await exec(
       `node dist/cli.js sync --config ${configPath} --merge direct`,
       { cwd: projectRoot }
@@ -343,8 +398,6 @@ repos:
       console.log(
         `\nMigrating from ADO to ${OWNER}/${repoName} with defaultBranch: main...`
       );
-      // Note: uses controlled test constants (repoName from randomBytes,
-      // configPath from tmpDir), not user input. Standard integration test pattern.
       const output = await exec(
         `node dist/cli.js sync --config ${configPath} --merge direct`,
         { cwd: projectRoot }
@@ -397,13 +450,11 @@ repos:
     );
     console.log(firstOutput);
 
-    // First run should show CREATE
     assert.ok(
       firstOutput.includes("CREATE"),
       "First sync should include CREATE"
     );
 
-    // Second run - update file content to trigger a change
     const configPath2 = writeConfig(
       tmpDir,
       `id: lifecycle-existed-test
@@ -423,7 +474,6 @@ repos:
     );
     console.log(secondOutput);
 
-    // Second run should NOT show CREATE (repo already exists)
     assert.ok(
       !secondOutput.includes("CREATE"),
       "Second sync should NOT include CREATE (repo already existed)"
@@ -434,7 +484,7 @@ repos:
 
   test("fork dry-run: shows FORK but doesn't create repo", async () => {
     const repoName = generateRepoName();
-    // Do NOT add to reposToDelete — repo should not exist
+    reposToDelete.push(repoName);
 
     const configPath = writeConfig(
       tmpDir,
@@ -456,10 +506,8 @@ repos:
     );
     console.log(output);
 
-    // Verify output shows FORK
     assert.ok(output.includes("FORK"), "Dry-run output should include FORK");
 
-    // Verify repo was NOT actually created
     assert.ok(
       !(await repoExistsNoRetry(OWNER, repoName)),
       `Repo ${repoName} should NOT exist after dry-run`
@@ -473,7 +521,7 @@ repos:
     { skip: !HAS_ADO_CREDS },
     async () => {
       const repoName = generateRepoName();
-      // Do NOT add to reposToDelete — repo should not exist
+      reposToDelete.push(repoName);
 
       const configPath = writeConfig(
         tmpDir,
@@ -495,13 +543,11 @@ repos:
       );
       console.log(output);
 
-      // Verify output shows MIGRATE
       assert.ok(
         output.includes("MIGRATE"),
         "Dry-run output should include MIGRATE"
       );
 
-      // Verify repo was NOT actually created
       assert.ok(
         !(await repoExistsNoRetry(OWNER, repoName)),
         `Repo ${repoName} should NOT exist after dry-run`

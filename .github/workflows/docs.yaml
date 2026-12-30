@@ -13,158 +13,133 @@ on:
     tags:
       # Floating `vN` tags only. release.yaml moves `vN` *after* pushing the
       # three-part tag, so a `v*.*.*` trigger checks out before `vN` has moved
-      # and builds the previous release's docs. Matching `v*` fired both and
-      # the `vN` run silently corrected the stale one.
-      - "v[0-9]"
+      # and builds the previous release's docs.
+      - "v[0-9]+"
+  pull_request:
+    branches:
+      - "main"
+    paths:
+      - "docs/**"
+      - "mkdocs.yml"
+      - ".github/workflows/docs.yaml"
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
 
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('pages-pr-{0}', github.ref) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    permissions:
+      contents: read
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d
+        uses: anthony-spruyt/repo-operator/.github/actions/harden-runner@2f28ebf38280b60883c64829f969c6f74ddec606 # main
         with:
-          egress-policy: audit
-
-      - name: Generate app token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
-        with:
-          client-id: ${{ vars.RELEASE_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          allowed-endpoints: >-
+            api.github.com:443
+            files.pythonhosted.org:443
+            github.com:443
+            pypi.org:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.x"
 
-      - name: Install MkDocs Material
-        run: pip install 'mkdocs<2' 'mkdocs-material<9.7' mike
+      - name: Install docs toolchain
+        run: pip install --require-hashes -r docs/requirements.txt
+
+      - name: Build docs
+        if: github.event_name == 'pull_request'
+        run: mkdocs build --strict
 
       - name: Configure git for mike
+        if: github.event_name != 'pull_request'
         run: |
           git config user.name "xfg-release[bot]"
           git config user.email "xfg-release[bot]@users.noreply.github.com"
 
-      - name: Build released majors from floating tags
-        # Source of truth is the `v{N}` floating tags maintained by
-        # release.yaml. The highest one also gets the `latest` alias.
-        # Adding a new major (v7+) needs no changes here — release.yaml
-        # creates the floating tag and this loop picks it up automatically.
+      - name: Deploy released major as latest
+        if: ${{ github.event_name != 'pull_request' && github.ref_type == 'tag' }}
+        # `--alias-type copy` is load-bearing: Pages does not follow symlinks,
+        # so a symlinked `latest` alias 404s.
         run: |
-          set -euo pipefail
-          highest="$(git tag -l 'v[0-9]' | sort -V | tail -1)"
-          if [ -z "$highest" ]; then
-            echo "No released major tags (v[0-9]) found; skipping versioned deploys"
-            exit 0
-          fi
-          for tag in $(git tag -l 'v[0-9]' | sort -V); do
-            major="${tag#v}"
-            workdir="/tmp/${tag}-docs"
-            git worktree add "$workdir" "$tag"
-            if [ "$tag" = "$highest" ]; then
-              mike deploy --update-aliases --alias-type copy \
-                --config-file "$workdir/mkdocs.yml" "${major}.x" latest
-            else
-              mike deploy --config-file "$workdir/mkdocs.yml" "${major}.x"
-            fi
-            git worktree remove "$workdir"
-          done
+          major="${GITHUB_REF_NAME#v}"
+          mike deploy --update-aliases --alias-type copy "${major}.x" latest
+          mike set-default latest
 
-      - name: Build unreleased main under `next`
-        # Preview of unreleased docs — shown as its own tab, never aliased
-        # to `latest`, so users don't see main's content as a released version.
+      - name: Deploy unreleased main as next
+        if: ${{ github.event_name != 'pull_request' && github.ref_type != 'tag' }}
         run: mike deploy next
 
-      - name: Set default version
-        run: mike set-default latest
+      - name: Bundle gh-pages
+        if: github.event_name != 'pull_request'
+        run: git bundle create "${RUNNER_TEMP}/gh-pages.bundle" gh-pages
 
-      - name: Extract site for deployment
-        run: |
-          # Check out the built site from local gh-pages branch
-          git worktree add /tmp/site gh-pages
-          # Remove .git artifacts from the deployment directory
-          rm -rf /tmp/site/.git
-
-      - name: Configure Pages
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6
-
-      - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5
+      - name: Upload site
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          path: /tmp/site
+          name: gh-pages
+          path: ${{ runner.temp }}/gh-pages.bundle
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Deploy to GitHub Pages
-        id: deploy
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Harden Runner
+        uses: anthony-spruyt/repo-operator/.github/actions/harden-runner@2f28ebf38280b60883c64829f969c6f74ddec606 # main
+        with:
+          allowed-endpoints: >-
+            api.github.com:443
+            github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
 
-      - name: Save mike state to gh-pages branch
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Download site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: gh-pages
+          path: ${{ runner.temp }}/site
+
+      - name: Restore gh-pages
+        run: git fetch --no-tags "${RUNNER_TEMP}/site/gh-pages.bundle" "gh-pages:refs/heads/gh-pages"
+
+      - name: Generate app token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
+        with:
+          client-id: ${{ secrets.RELEASE_PLEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Push gh-pages
         env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          TREE_SHA=$(git rev-parse "gh-pages^{tree}")
-          MESSAGE=$(git log -1 --format=%s gh-pages)
-
-          # Push local gh-pages objects to a temporary tag ref so GitHub
-          # has the tree/blob objects. Tags are not covered by the
-          # branch-signatures ruleset (refs/heads/**).
-          git push --force origin "gh-pages:refs/tags/_gh-pages-staging"
-
-          # Get parent commit SHA (empty string if gh-pages doesn't exist on remote)
-          PARENT_SHA=""
-          if gh api "repos/${{ github.repository }}/git/ref/heads/gh-pages" --jq '.object.sha' > /tmp/parent_sha 2>/dev/null; then
-            PARENT_SHA=$(cat /tmp/parent_sha)
-          fi
-
-          # Create a signed commit via the GitHub API
-          if [ -n "$PARENT_SHA" ]; then
-            COMMIT_SHA=$(gh api "repos/${{ github.repository }}/git/commits" \
-              --method POST \
-              -f "message=$MESSAGE" \
-              -f "tree=$TREE_SHA" \
-              -f "parents[]=$PARENT_SHA" \
-              --jq '.sha')
-
-            gh api "repos/${{ github.repository }}/git/refs/heads/gh-pages" \
-              --method PATCH \
-              -f "sha=$COMMIT_SHA" \
-              -F "force=true"
-          else
-            COMMIT_SHA=$(gh api "repos/${{ github.repository }}/git/commits" \
-              --method POST \
-              -f "message=$MESSAGE" \
-              -f "tree=$TREE_SHA" \
-              --jq '.sha')
-
-            gh api "repos/${{ github.repository }}/git/refs" \
-              --method POST \
-              -f "ref=refs/heads/gh-pages" \
-              -f "sha=$COMMIT_SHA"
-          fi
-
-          echo "Saved mike state as verified commit $COMMIT_SHA to gh-pages"
-
-      - name: Clean up staging tag
-        if: always()
-        run: git push origin --delete refs/tags/_gh-pages-staging || true
-
-      - name: Clean up worktree
-        if: always()
-        run: git worktree remove /tmp/site || true
+          auth=$(printf 'x-access-token:%s' "$APP_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          git push origin refs/heads/gh-pages:refs/heads/gh-pages

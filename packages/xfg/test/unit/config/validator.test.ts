@@ -5,8 +5,9 @@ import {
   validateForSync,
   hasActionableSettings,
   validateSecretsConfig,
-  validateVariableSecretOverlaps,
+  validateNormalizedConfig,
 } from "../../../src/config/validator.js";
+import { normalizeConfig } from "../../../src/config/normalizer.js";
 import { ValidationError } from "../../../src/shared/errors.js";
 import type {
   RawConfig,
@@ -14,6 +15,7 @@ import type {
   RawFileConfig,
   RawRepoConfig,
   RawRepoSettings,
+  RawRootSettings,
   SecretConfig,
 } from "../../../src/config/index.js";
 
@@ -1202,6 +1204,22 @@ describe("validateRawConfig", () => {
       );
     });
 
+    for (const host of [
+      "user@ghe.corp",
+      "ghe.corp:8443",
+      " ghe.corp",
+      "ghe corp",
+      "ghe.corp.",
+    ]) {
+      test(`throws when githubHosts entry is not a hostname: ${JSON.stringify(host)}`, () => {
+        const config = createValidConfig({ githubHosts: [host] });
+        assert.throws(
+          () => validateRawConfig(config),
+          /githubHosts entries must be hostnames/
+        );
+      });
+    }
+
     test("throws when githubHosts contains path", () => {
       const config = createValidConfig({
         githubHosts: ["github.mycompany.com/path"],
@@ -2036,7 +2054,7 @@ describe("validateRawConfig", () => {
       });
       assert.throws(
         () => validateRawConfig(config),
-        /bypassMode must be one of: always, pull_request/
+        /bypassMode must be one of: always, pull_request, exempt/
       );
     });
 
@@ -2053,6 +2071,11 @@ describe("validateRawConfig", () => {
                   bypassMode: "pull_request",
                 },
                 { actorId: 789, actorType: "User" },
+                {
+                  actorId: 2753244,
+                  actorType: "Integration",
+                  bypassMode: "exempt",
+                },
               ],
             },
           },
@@ -2540,6 +2563,66 @@ describe("validateRawConfig", () => {
       assert.doesNotThrow(() => validateRawConfig(config));
     });
 
+    test("accepts $matchBy on a bypassActors merge directive", () => {
+      const config = createValidConfig({
+        settings: {
+          rulesets: {
+            "main-protection": {
+              target: "branch",
+              bypassActors: {
+                $arrayMerge: "merge",
+                $matchBy: "actorId",
+                $values: [{ actorId: 123, actorType: "Integration" }],
+              } as never,
+            },
+          },
+        },
+      });
+
+      assert.doesNotThrow(() => validateRawConfig(config));
+    });
+
+    test("accepts $matchBy on a rules merge directive", () => {
+      const config = createValidConfig({
+        settings: {
+          rulesets: {
+            "main-protection": {
+              target: "branch",
+              rules: {
+                $arrayMerge: "merge",
+                $matchBy: "type",
+                $values: [{ type: "required_signatures" }],
+              } as never,
+            },
+          },
+        },
+      });
+
+      assert.doesNotThrow(() => validateRawConfig(config));
+    });
+
+    test("rejects a non-string $matchBy on a rules directive", () => {
+      const config = createValidConfig({
+        settings: {
+          rulesets: {
+            "main-protection": {
+              target: "branch",
+              rules: {
+                $arrayMerge: "merge",
+                $matchBy: 1,
+                $values: [{ type: "required_signatures" }],
+              } as never,
+            },
+          },
+        },
+      });
+
+      assert.throws(
+        () => validateRawConfig(config),
+        /rules must be an array or \$arrayMerge directive/
+      );
+    });
+
     test("accepts $arrayMerge directive on conditions.refName.include", () => {
       const config = createValidConfig({
         settings: {
@@ -2883,6 +2966,49 @@ describe("validateRawConfig", () => {
         () => validateRawConfig(config),
         /duplicate group 'mygroup'/
       );
+    });
+
+    test("rejects a group file key inside .git", () => {
+      const config = createValidConfig({
+        groups: {
+          mygroup: {
+            files: { ".git/hooks/post-checkout": { content: "x" } },
+          },
+        },
+        repos: [{ git: "git@github.com:org/repo.git", groups: ["mygroup"] }],
+      });
+      assert.throws(() => validateRawConfig(config), /'\.git'/);
+    });
+
+    test("rejects a group file key with path traversal", () => {
+      const config = createValidConfig({
+        groups: {
+          mygroup: { files: { "../escape.txt": { content: "x" } } },
+        },
+        repos: [{ git: "git@github.com:org/repo.git", groups: ["mygroup"] }],
+      });
+      assert.throws(() => validateRawConfig(config), /relative path/);
+    });
+
+    test("rejects a conditional group file key inside .git", () => {
+      const config = createValidConfig({
+        groups: { a: { files: { "a.txt": { content: "a" } } } },
+        conditionalGroups: [
+          {
+            when: { allOf: ["a"] },
+            files: { "sub/.GIT/config": { content: "x" } },
+          },
+        ],
+        repos: [{ git: "git@github.com:org/repo.git", groups: ["a"] }],
+      });
+      assert.throws(() => validateRawConfig(config), /'\.git'/);
+    });
+
+    test("rejects a repo file override key inside .git", () => {
+      const config = createValidConfig({
+        files: { ".git/config": { content: "x" } },
+      });
+      assert.throws(() => validateRawConfig(config), /'\.git'/);
     });
 
     test("throws for reserved group name 'inherit'", () => {
@@ -3776,6 +3902,36 @@ describe("hasActionableSettings", () => {
 
   test("returns false when repo is false (opt-out)", () => {
     assert.equal(hasActionableSettings({ repo: false as never }), false);
+  });
+
+  test("returns false for secrets only — xfg sync must not process secrets", () => {
+    assert.equal(
+      hasActionableSettings({ secrets: { MY_SECRET: { env: "SRC" } } }),
+      false
+    );
+  });
+
+  test("returns false for secrets with deleteOrphaned only", () => {
+    assert.equal(
+      hasActionableSettings({
+        secrets: Object.assign({}, { deleteOrphaned: true }),
+      }),
+      false
+    );
+  });
+});
+
+describe("validateForSync with secrets", () => {
+  test("a secrets-only config leaves xfg sync with nothing to do", () => {
+    const config: RawConfig = {
+      id: "test-config",
+      settings: { secrets: { MY_SECRET: { env: "SRC" } } },
+      repos: [{ git: "git@github.com:org/repo.git" }],
+    };
+    assert.throws(
+      () => validateForSync(config),
+      /Config requires at least one of/
+    );
   });
 });
 
@@ -5410,21 +5566,34 @@ describe("group extends validation", () => {
   describe("validateSecrets", () => {
     test("accepts valid secret config", () => {
       const config = createValidConfig({
-        secrets: { MY_SECRET: { env: "SOURCE_VAR" } },
+        settings: { secrets: { MY_SECRET: { env: "SOURCE_VAR" } } },
       });
       assert.doesNotThrow(() => validateSecretsConfig(config));
     });
 
     test("rejects secret names starting with GITHUB_", () => {
       const config = createValidConfig({
-        secrets: { GITHUB_TOKEN: { env: "TOKEN" } },
+        settings: { secrets: { GITHUB_TOKEN: { env: "TOKEN" } } },
       });
       assert.throws(() => validateSecretsConfig(config), /GITHUB_/);
     });
 
+    test("rejects xfg credentials as a secret source", () => {
+      for (const env of [
+        "GH_TOKEN",
+        "xfg_github_app_private_key",
+        "GITLAB_TOKEN",
+      ]) {
+        const config = createValidConfig({
+          settings: { secrets: { MY_SECRET: { env } } },
+        });
+        assert.throws(() => validateSecretsConfig(config), /credential/, env);
+      }
+    });
+
     test("rejects secret without env field", () => {
       const config = createValidConfig({
-        secrets: { MY_SECRET: {} as SecretConfig },
+        settings: { secrets: { MY_SECRET: {} as SecretConfig } },
       });
       assert.throws(() => validateSecretsConfig(config), /env/);
     });
@@ -5436,9 +5605,11 @@ describe("group extends validation", () => {
 
     test("rejects deleteOrphaned used as a secret name", () => {
       const config = createValidConfig({
-        secrets: {
-          deleteOrphaned: { env: "FOO" },
-        } as unknown as RawConfig["secrets"],
+        settings: {
+          secrets: {
+            deleteOrphaned: { env: "FOO" },
+          } as unknown as RawRootSettings["secrets"],
+        },
       });
       assert.throws(
         () => validateSecretsConfig(config),
@@ -5448,9 +5619,11 @@ describe("group extends validation", () => {
 
     test("rejects duplicate case-insensitive secret names", () => {
       const config = createValidConfig({
-        secrets: {
-          MY_SECRET: { env: "SRC_UPPER" },
-          my_secret: { env: "SRC_LOWER" },
+        settings: {
+          secrets: {
+            MY_SECRET: { env: "SRC_UPPER" },
+            my_secret: { env: "SRC_LOWER" },
+          },
         },
       });
       assert.throws(
@@ -5461,133 +5634,422 @@ describe("group extends validation", () => {
 
     test("rejects secret names with invalid characters", () => {
       const config = createValidConfig({
-        secrets: { "MY-SECRET": { env: "SRC" } },
+        settings: { secrets: { "MY-SECRET": { env: "SRC" } } },
       });
       assert.throws(() => validateSecretsConfig(config), /invalid.*character/i);
     });
-  });
 
-  describe("secrets-only config", () => {
-    test("accepts config with only secrets and repos", () => {
-      const config: RawConfig = {
-        id: "test",
-        repos: [{ git: "https://github.com/o/r.git" }],
-        secrets: {
-          MY_SECRET: { env: "SOURCE_VAR" },
-        },
-      };
-      assert.doesNotThrow(() => validateRawConfig(config));
-    });
-  });
-
-  describe("cross-validation", () => {
-    test("rejects overlapping variable and secret names", () => {
-      const config = createValidConfig({
-        repos: [
-          {
-            git: "https://github.com/o/r.git",
-            settings: {
-              variables: { DEPLOY_TOKEN: "value" },
-            },
-          },
-        ],
-        secrets: {
-          DEPLOY_TOKEN: { env: "SRC" },
-        },
-      });
-      assert.throws(() => validateForSync(config), /DEPLOY_TOKEN.*overlap/i);
-    });
-
-    test("rejects overlapping root variable and secret names", () => {
-      const config = createValidConfig({
-        settings: {
-          variables: { DEPLOY_TOKEN: "value" },
-        },
-        secrets: {
-          DEPLOY_TOKEN: { env: "SRC" },
-        },
-      });
-      assert.throws(() => validateForSync(config), /DEPLOY_TOKEN.*overlap/i);
-    });
-
-    test("rejects overlapping group variable and secret names", () => {
+    test("validates secrets declared on a group layer", () => {
       const config: RawConfig = {
         id: "test-config",
         files: { "f.json": { content: {} } },
         groups: {
-          myGroup: {
-            settings: {
-              variables: { DEPLOY_TOKEN: "value" },
-            },
-          },
+          myGroup: { settings: { secrets: { "BAD-NAME": { env: "SRC" } } } },
         },
         repos: [{ git: "git@github.com:org/repo.git", groups: ["myGroup"] }],
-        secrets: { DEPLOY_TOKEN: { env: "SRC" } },
       };
-      assert.throws(() => validateForSync(config), /DEPLOY_TOKEN.*overlap/i);
+      assert.throws(() => validateSecretsConfig(config), /invalid.*character/i);
     });
 
-    test("rejects overlapping conditional group variable and secret names", () => {
+    test("validates secrets declared on a repo layer", () => {
       const config: RawConfig = {
         id: "test-config",
         files: { "f.json": { content: {} } },
-        groups: { g1: {} },
-        conditionalGroups: [
+        repos: [
           {
-            when: { allOf: ["g1"] },
+            git: "git@github.com:org/repo.git",
+            settings: { secrets: { MY_SECRET: {} as SecretConfig } },
+          },
+        ],
+      };
+      assert.throws(() => validateSecretsConfig(config), /env/);
+    });
+
+    test("accepts inherit: false in a repo secrets block", () => {
+      const config: RawConfig = {
+        id: "test-config",
+        files: { "f.json": { content: {} } },
+        repos: [
+          {
+            git: "git@github.com:org/repo.git",
             settings: {
-              variables: { DEPLOY_TOKEN: "value" },
+              secrets: Object.assign(
+                { MY_SECRET: { env: "SRC" } },
+                { inherit: false }
+              ) as RawRepoSettings["secrets"],
             },
           },
         ],
-        repos: [{ git: "git@github.com:org/repo.git", groups: ["g1"] }],
-        secrets: { DEPLOY_TOKEN: { env: "SRC" } },
       };
-      assert.throws(() => validateForSync(config), /DEPLOY_TOKEN.*overlap/i);
+      assert.doesNotThrow(() => validateSecretsConfig(config));
     });
 
-    test("rejects case-insensitive overlapping variable and secret names", () => {
+    test("accepts inherit: true in a repo secrets block", () => {
+      const config: RawConfig = {
+        id: "test-config",
+        files: { "f.json": { content: {} } },
+        repos: [
+          {
+            git: "git@github.com:org/repo.git",
+            settings: {
+              secrets: Object.assign(
+                { MY_SECRET: { env: "SRC" } },
+                { inherit: true }
+              ) as RawRepoSettings["secrets"],
+            },
+          },
+        ],
+      };
+      assert.doesNotThrow(() => validateSecretsConfig(config));
+    });
+
+    test("rejects inherit in root-level secrets", () => {
       const config = createValidConfig({
         settings: {
-          variables: { deploy_token: "value" },
+          secrets: Object.assign(
+            { MY_SECRET: { env: "SRC" } },
+            { inherit: false }
+          ) as RawRootSettings["secrets"],
         },
-        secrets: { DEPLOY_TOKEN: { env: "SRC" } },
       });
-      assert.throws(() => validateForSync(config), /deploy_token.*overlap/i);
+      assert.throws(
+        () => validateRawConfig(config),
+        /nothing to inherit from/i
+      );
     });
   });
 
-  describe("validateVariableSecretOverlaps standalone", () => {
-    test("detects overlap when called independently", () => {
-      const config = createValidConfig({
-        settings: {
-          variables: { API_KEY: "value" },
-        },
-        secrets: { API_KEY: { env: "SRC" } },
-      });
+  describe("secrets-only config", () => {
+    test("accepts config with secrets only under repos[].settings", () => {
+      const config: RawConfig = {
+        id: "test",
+        repos: [
+          {
+            git: "https://github.com/o/r.git",
+            settings: { secrets: { MY_SECRET: { env: "SOURCE_VAR" } } },
+          },
+        ],
+      };
+      assert.doesNotThrow(() => validateRawConfig(config));
+    });
+
+    test("throws the migration error for a root-level secrets block", () => {
+      const config = {
+        id: "test",
+        repos: [{ git: "https://github.com/o/r.git" }],
+        secrets: { MY_SECRET: { env: "SOURCE_VAR" } },
+      } as unknown as RawConfig;
+
       assert.throws(
-        () => validateVariableSecretOverlaps(config),
-        /API_KEY.*overlap/i
+        () => validateRawConfig(config),
+        (err: Error) => {
+          assert.ok(
+            err.message.includes("settings.secrets"),
+            `Expected 'settings.secrets' in message, got: ${err.message}`
+          );
+          assert.ok(
+            !err.message.includes("Config requires at least one of"),
+            `Expected migration error, got the generic error: ${err.message}`
+          );
+          return true;
+        }
+      );
+    });
+
+    test("throws ValidationError, not TypeError, when repos is missing", () => {
+      const config = {
+        id: "test",
+        settings: { secrets: { MY_SECRET: { env: "SOURCE_VAR" } } },
+      } as unknown as RawConfig;
+
+      assert.throws(
+        () => validateRawConfig(config),
+        (err: unknown) => {
+          assert.ok(
+            err instanceof ValidationError,
+            `Expected ValidationError, got: ${String(err)}`
+          );
+          return true;
+        }
+      );
+    });
+  });
+
+  describe("validateNormalizedConfig", () => {
+    test("rejects a root secret colliding with a per-repo variable", () => {
+      const raw = createValidConfig({
+        settings: { secrets: { MY_KEY: { env: "X" } } },
+        repos: [
+          {
+            git: "https://github.com/o/r.git",
+            settings: { variables: { MY_KEY: "hello" } },
+          },
+        ],
+      });
+      const normalized = normalizeConfig(raw, {});
+      assert.throws(
+        () => validateNormalizedConfig(normalized),
+        /MY_KEY.*overlap/i
+      );
+    });
+
+    test("names the repo in the overlap error", () => {
+      const raw = createValidConfig({
+        settings: { secrets: { MY_KEY: { env: "X" } } },
+        repos: [
+          {
+            git: "https://github.com/o/r.git",
+            settings: { variables: { MY_KEY: "hello" } },
+          },
+        ],
+      });
+      const normalized = normalizeConfig(raw, {});
+      assert.throws(
+        () => validateNormalizedConfig(normalized),
+        (err: Error) => {
+          assert.ok(
+            err.message.includes("https://github.com/o/r.git"),
+            `Expected the repo to be named, got: ${err.message}`
+          );
+          return true;
+        }
+      );
+    });
+
+    test("rejects a case-insensitive collision", () => {
+      const raw = createValidConfig({
+        settings: {
+          secrets: { DEPLOY_TOKEN: { env: "X" } },
+          variables: { deploy_token: "value" },
+        },
+      });
+      const normalized = normalizeConfig(raw, {});
+      assert.throws(
+        () => validateNormalizedConfig(normalized),
+        /deploy_token.*overlap/i
+      );
+    });
+
+    test("rejects a collision introduced by a group layer", () => {
+      const raw: RawConfig = {
+        id: "test-config",
+        files: { "f.json": { content: {} } },
+        settings: { secrets: { DEPLOY_TOKEN: { env: "X" } } },
+        groups: {
+          myGroup: { settings: { variables: { DEPLOY_TOKEN: "value" } } },
+        },
+        repos: [{ git: "git@github.com:org/repo.git", groups: ["myGroup"] }],
+      };
+      const normalized = normalizeConfig(raw, {});
+      assert.throws(
+        () => validateNormalizedConfig(normalized),
+        /DEPLOY_TOKEN.*overlap/i
+      );
+    });
+
+    test("does not report deleteOrphaned as an overlap", () => {
+      const raw = createValidConfig({
+        settings: {
+          secrets: Object.assign(
+            { MY_SECRET: { env: "X" } },
+            { deleteOrphaned: true }
+          ) as RawRootSettings["secrets"],
+          variables: Object.assign(
+            { MY_VAR: "value" },
+            { deleteOrphaned: true }
+          ) as RawRootSettings["variables"],
+        },
+      });
+      const normalized = normalizeConfig(raw, {});
+      assert.doesNotThrow(() => validateNormalizedConfig(normalized));
+    });
+
+    test("catches a root-level collision when repos is empty", () => {
+      const raw: RawConfig = {
+        id: "test-config",
+        files: { "f.json": { content: {} } },
+        settings: {
+          secrets: { DEPLOY_TOKEN: { env: "X" } },
+          variables: { DEPLOY_TOKEN: "value" },
+        },
+        repos: [],
+      };
+      const normalized = normalizeConfig(raw, {});
+      assert.throws(
+        () => validateNormalizedConfig(normalized),
+        /DEPLOY_TOKEN.*overlap/i
       );
     });
 
     test("passes when no overlap exists", () => {
-      const config = createValidConfig({
+      const raw = createValidConfig({
         settings: {
+          secrets: { MY_SECRET: { env: "X" } },
           variables: { MY_VAR: "value" },
         },
-        secrets: { MY_SECRET: { env: "SRC" } },
       });
-      assert.doesNotThrow(() => validateVariableSecretOverlaps(config));
+      const normalized = normalizeConfig(raw, {});
+      assert.doesNotThrow(() => validateNormalizedConfig(normalized));
     });
+  });
+});
 
-    test("passes when no secrets defined", () => {
-      const config = createValidConfig({
-        settings: {
-          variables: { MY_VAR: "value" },
-        },
-      });
-      assert.doesNotThrow(() => validateVariableSecretOverlaps(config));
-    });
+describe("settings.collaborators validation", () => {
+  const base = (settings: RawRootSettings, repoSettings?: RawRepoSettings) =>
+    ({
+      id: "test-config",
+      settings,
+      repos: [{ git: "git@github.com:me/repo.git", settings: repoSettings }],
+    }) as RawConfig;
+
+  test("accepts users and deleteOrphaned", () => {
+    assert.doesNotThrow(() =>
+      validateRawConfig(
+        base({
+          collaborators: { users: ["spruyt-labs-bot"], deleteOrphaned: true },
+        })
+      )
+    );
+  });
+
+  test("rejects non-object collaborators", () => {
+    assert.throws(
+      () =>
+        validateRawConfig(
+          base({
+            collaborators: ["x"] as unknown as RawRootSettings["collaborators"],
+          })
+        ),
+      /collaborators must be an object/
+    );
+  });
+
+  test("rejects users that is not an array", () => {
+    assert.throws(
+      () =>
+        validateRawConfig(
+          base({
+            collaborators: {
+              users: "bot" as unknown as string[],
+            },
+          })
+        ),
+      /collaborators\.users must be an array/
+    );
+  });
+
+  test("rejects invalid GitHub usernames", () => {
+    for (const bad of [
+      "-bot",
+      "bot-",
+      "has space",
+      "dependabot[bot]",
+      "a".repeat(40),
+      "",
+    ]) {
+      assert.throws(
+        () => validateRawConfig(base({ collaborators: { users: [bad] } })),
+        /not a valid GitHub username/,
+        bad
+      );
+    }
+  });
+
+  test("rejects non-boolean deleteOrphaned", () => {
+    assert.throws(
+      () =>
+        validateRawConfig(
+          base({
+            collaborators: {
+              deleteOrphaned: "yes" as unknown as boolean,
+            },
+          })
+        ),
+      /collaborators\.deleteOrphaned must be a boolean/
+    );
+  });
+
+  test("rejects unknown keys", () => {
+    assert.throws(
+      () =>
+        validateRawConfig(
+          base({
+            collaborators: {
+              users: ["bot"],
+              permission: "admin",
+            } as unknown as RawRootSettings["collaborators"],
+          })
+        ),
+      /collaborators: unknown key 'permission'/
+    );
+  });
+
+  test("rejects inherit at root", () => {
+    assert.throws(
+      () =>
+        validateRawConfig(
+          base({
+            collaborators: {
+              inherit: false,
+            } as unknown as RawRootSettings["collaborators"],
+          })
+        ),
+      /'inherit' is not allowed in root-level collaborators/
+    );
+  });
+
+  test("allows inherit at repo level", () => {
+    assert.doesNotThrow(() =>
+      validateRawConfig(
+        base(
+          { collaborators: { users: ["bot"] } },
+          { collaborators: { inherit: false } }
+        )
+      )
+    );
+  });
+
+  test("rejects non-boolean inherit at repo level", () => {
+    assert.throws(
+      () =>
+        validateRawConfig(
+          base(
+            { collaborators: { users: ["bot"] } },
+            { collaborators: { inherit: "no" as unknown as boolean } }
+          )
+        ),
+      /collaborators\.inherit must be a boolean/
+    );
+  });
+
+  test("allows inherit in groups", () => {
+    const config = {
+      id: "test-config",
+      settings: { collaborators: { users: ["bot"] } },
+      groups: { g: { settings: { collaborators: { inherit: false } } } },
+      repos: [{ git: "git@github.com:me/repo.git", groups: ["g"] }],
+    } as RawConfig;
+    assert.doesNotThrow(() => validateRawConfig(config));
+  });
+
+  test("collaborators-only config is actionable for sync", () => {
+    assert.doesNotThrow(() =>
+      validateForSync(base({ collaborators: { users: ["bot"] } }))
+    );
+  });
+
+  test("hasActionableSettings: users or deleteOrphaned", () => {
+    assert.equal(
+      hasActionableSettings({ collaborators: { users: ["bot"] } }),
+      true
+    );
+    assert.equal(
+      hasActionableSettings({ collaborators: { deleteOrphaned: true } }),
+      true
+    );
+    assert.equal(
+      hasActionableSettings({ collaborators: { users: [] } }),
+      false
+    );
   });
 });

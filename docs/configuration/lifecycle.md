@@ -37,6 +37,11 @@ Before processing each repo, xfg checks if the target repository exists:
 Fork an existing repo into your organization or personal account:
 
 ```yaml
+id: lifecycle
+files:
+  .prettierrc.json:
+    content: { semi: false }
+
 repos:
   # Fork into an organization
   - git: git@github.com:my-org/forked-tool.git
@@ -61,6 +66,11 @@ If the repo already exists, the `upstream` field is ignored.
     When using a `git` array with `upstream`, the same upstream is applied to all expanded repos:
 
     ```yaml
+    id: lifecycle
+    files:
+      .prettierrc.json:
+        content: { semi: false }
+
     repos:
       - git:
           - git@github.com:my-org/fork-a.git
@@ -84,6 +94,11 @@ If the repo already exists, the `upstream` field is ignored.
 Migrate a repo from another platform (e.g., Azure DevOps to GitHub):
 
 ```yaml
+id: lifecycle
+files:
+  .prettierrc.json:
+    content: { semi: false }
+
 repos:
   - git: git@github.com:my-org/migrated-app.git
     source: https://dev.azure.com/myorg/myproject/_git/legacy-app
@@ -101,9 +116,10 @@ If the repo already exists, the `source` field is ignored.
 
 ## Creation Settings
 
-When creating a new repo (via create, fork, or migrate), xfg applies settings from `settings.repo` if configured. Repos are created as **private** by default. Set `visibility: public` explicitly if needed.
+When creating a new repo (via create, fork, or migrate), xfg applies the repo's merged `settings.repo` (root, groups, and per-repo settings combined). A per-repo `repo: false` skips them. Repos are created as **private** by default. Set `visibility: public` explicitly if needed.
 
 ```yaml
+id: lifecycle
 settings:
   repo:
     description: "My new repository"
@@ -130,15 +146,16 @@ The following settings apply during repo creation:
 
 When `settings.repo.defaultBranch` is set, xfg renames the default branch during lifecycle operations:
 
-| Operation    | Behaviour                                                                                    |
-| ------------ | -------------------------------------------------------------------------------------------- |
-| **Create**   | After creating the repo, detects the actual branch name and renames it via the GitHub API    |
-| **Migrate**  | Before pushing the mirror clone, renames the source HEAD branch in git                       |
-| **Fork**     | Ignored — forked repos inherit the upstream's branch structure                               |
-| **Settings** | Existing behaviour — updates the GitHub API pointer (branch must already exist by that name) |
+| Operation    | Behaviour                                                                                 |
+| ------------ | ----------------------------------------------------------------------------------------- |
+| **Create**   | After creating the repo, detects the actual branch name and renames it via the GitHub API |
+| **Migrate**  | Before pushing the mirror clone, renames the source HEAD branch in git                    |
+| **Fork**     | Ignored — forked repos inherit the upstream's branch structure                            |
+| **Settings** | Updates the GitHub API pointer (the branch must exist)                                    |
 
 ```yaml
 # Migrate ADO repo with 'master', rename to 'main' on GitHub
+id: lifecycle
 repos:
   - git: git@github.com:my-org/migrated-app.git
     source: https://dev.azure.com/myorg/myproject/_git/legacy-app
@@ -161,9 +178,13 @@ In dry-run mode (`--dry-run`), lifecycle operations are reported but not execute
 
 ```text
 + CREATE my-org/new-repo
-+ FORK github.com/opensource/tool -> my-org/forked-tool
-+ MIGRATE dev.azure.com/myorg/legacy/old-api -> my-org/migrated-app
++ FORK git@github.com:opensource/cool-tool.git -> my-org/forked-tool
++ MIGRATE https://dev.azure.com/myorg/myproject/_git/legacy-app -> my-org/migrated-app
+
+Plan: 3 repos (1 to create, 1 to fork, 1 to migrate)
 ```
+
+`FORK` and `MIGRATE` lines show the `upstream` or `source` URL exactly as written in the config.
 
 ## Supported Platforms
 
@@ -173,6 +194,31 @@ In dry-run mode (`--dry-run`), lifecycle operations are reported but not execute
 | Fork (target)    | Yes    | -            | -      |
 | Migrate (target) | Yes    | -            | -      |
 | Migrate (source) | -      | Yes          | -      |
+
+## Authentication
+
+Create, fork, and migrate work with both auth types, for organizations and personal accounts:
+
+| Target owner     | PAT (`GH_TOKEN`) | [GitHub App](../platforms/github-app.md) installation token |
+| ---------------- | ---------------- | ----------------------------------------------------------- |
+| Organization     | Yes              | Yes                                                         |
+| Personal account | Yes              | Yes                                                         |
+
+A GitHub App needs these permissions on top of the [base set](../platforms/github-app.md#1-create-a-github-app):
+
+| Operation        | GitHub App permissions                                                              |
+| ---------------- | ----------------------------------------------------------------------------------- |
+| Create           | Repository creation: Read and write                                                 |
+| Migrate (target) | Repository creation: Read and write                                                 |
+| Fork             | Repository creation: Read and write, Administration: Read and write, Contents: Read |
+
+To fork, GitHub also needs the App installed on the target account with access to all its repositories, and on the upstream account with access to the upstream repo.
+
+After you change an App's permissions, the account owner must approve them on each installation before new tokens get them.
+
+GitHub sometimes reports a missing App permission as `HTTP 403: Rate Limit Exceeded`. When an App token gets a 403 on create, fork, or migrate, xfg stops at once and names the permissions above instead of retrying. Real rate limits are still retried. `--dry-run` does not check permissions.
+
+The Actions `GITHUB_TOKEN` can't be given these permissions, so it can't create, fork, or migrate repos. Use a GitHub App or a PAT.
 
 ## Example: Full Lifecycle Config
 

@@ -3,13 +3,18 @@ import type { GitHubRepoInfo } from "../repo/index.js";
 import type { GitAuthOptions, GitHubAppTokenManager } from "../vcs/index.js";
 import type { AuthResult, IAuthOptionsBuilder } from "./types.js";
 import type { ILogger } from "../shared/logger.js";
-import { resolveGitHubToken } from "../shared/gh-token-utils.js";
+import type { IGitHubHostPolicy } from "../shared/github-host-policy.js";
+import {
+  noAppInstallationMessage,
+  resolveGitHubToken,
+} from "../shared/gh-token-utils.js";
 
 export class AuthOptionsBuilder implements IAuthOptionsBuilder {
   constructor(
     private readonly tokenManager: GitHubAppTokenManager | null,
     private readonly log?: ILogger,
-    private readonly envToken?: string
+    private readonly envToken?: string,
+    private readonly hostPolicy?: IGitHubHostPolicy
   ) {}
 
   async resolve(
@@ -34,6 +39,7 @@ export class AuthOptionsBuilder implements IAuthOptionsBuilder {
       context: repoName,
       log: this.log,
       envToken: this.envToken,
+      hostPolicy: this.hostPolicy,
     });
 
     if (resolved.skipped) {
@@ -42,7 +48,7 @@ export class AuthOptionsBuilder implements IAuthOptionsBuilder {
         skipResult: {
           success: true,
           repoName,
-          message: `No GitHub App installation found for ${repoInfo.owner}`,
+          message: noAppInstallationMessage(repoInfo.owner),
           skipped: true,
         },
       };

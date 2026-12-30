@@ -1,6 +1,6 @@
 import { test, describe, before, after } from "node:test";
 import { strict as assert } from "node:assert";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -26,20 +26,20 @@ let testRepo: string;
 let tmpDir: string;
 
 async function getVariables(): Promise<Variable[]> {
-  try {
-    const output = await execWithRetry(
-      `gh api repos/${testRepo}/actions/variables --jq '.variables'`
-    );
-    return JSON.parse(output) as Variable[];
-  } catch {
-    return [];
-  }
+  const output = await execWithRetry(
+    `gh api repos/${testRepo}/actions/variables --jq '.variables'`
+  );
+  return JSON.parse(output) as Variable[];
 }
 
-async function runSync(configPath: string, extraArgs = ""): Promise<string> {
+async function runSync(
+  configPath: string,
+  extraArgs = "",
+  summaryPath?: string
+): Promise<string> {
   return exec(
     `node dist/cli.js sync --config ${configPath} ${extraArgs}`.trim(),
-    { cwd: projectRoot }
+    { cwd: projectRoot, env: { GITHUB_STEP_SUMMARY: summaryPath } }
   );
 }
 
@@ -83,7 +83,6 @@ repos:
   });
 
   test("updates variable value", async () => {
-    // Ensure variable exists before testing update (decouples from prior test ordering)
     const setupConfigPath = writeConfig(
       tmpDir,
       `id: integration-test-github-variables-setup
@@ -115,7 +114,16 @@ repos:
 `
     );
 
-    await runSync(configPath);
+    const summaryPath = join(tmpDir, "update-summary.md");
+    const output = await runSync(configPath, "", summaryPath);
+
+    assert.ok(
+      output.includes('~ variable "XFG_TEST_VAR"'),
+      `apply output should name the variable, got: ${output}`
+    );
+    const summary = readFileSync(summaryPath, "utf-8");
+    assert.ok(summary.includes("## xfg Apply"), summary);
+    assert.ok(summary.includes('! variable "XFG_TEST_VAR"'), summary);
 
     await withTestRetry(
       async () => {
@@ -148,7 +156,6 @@ repos:
   });
 
   test("deletes orphaned variables with deleteOrphaned", async () => {
-    // Ensure variable exists before testing deletion (decouples from prior test ordering)
     const setupConfigPath = writeConfig(
       tmpDir,
       `id: integration-test-github-variables-setup
@@ -183,7 +190,15 @@ repos:
 `
     );
 
-    await runSync(configPath);
+    const summaryPath = join(tmpDir, "delete-summary.md");
+    const output = await runSync(configPath, "", summaryPath);
+
+    assert.ok(
+      output.includes('- variable "XFG_TEST_VAR"'),
+      `apply output should name the deleted variable, got: ${output}`
+    );
+    const summary = readFileSync(summaryPath, "utf-8");
+    assert.ok(summary.includes('- variable "XFG_TEST_VAR"'), summary);
 
     await withTestRetry(
       async () => {

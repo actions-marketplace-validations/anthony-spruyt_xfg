@@ -77,13 +77,17 @@ nav:
       - Multi-File Config: configuration/multi-file.md
       - PR Options: configuration/pr-options.md
       - PR Templates: configuration/pr-templates.md
+      - AI Commit Messages: configuration/ai-messages.md
       - Repo Lifecycle: configuration/lifecycle.md
       - Repository Settings: configuration/repo-settings.md
       - GitHub Rulesets: configuration/rulesets.md
       - GitHub Labels: configuration/labels.md
       - GitHub Variables: configuration/variables.md
       - Secrets: configuration/secrets.md
+      - GitHub Collaborators: configuration/collaborators.md
+      - GitHub Environments: configuration/environments.md
       - Code Scanning: configuration/code-scanning.md
+      - GitHub Actions Settings: configuration/actions.md
   - Examples:
       - Overview: examples/index.md
       - Multi-File Sync: examples/multi-file-sync.md
@@ -112,6 +116,8 @@ nav:
       - CLI Options: reference/cli-options.md
       - Config Schema: reference/config-schema.md
   - Migration:
+      - v8 to v9: migration-v9.md
+      - v6 to v7: migration-v7.md
       - v4 to v5: migration-v5.md
       - v3 to v4: migration-v4.md
   - Troubleshooting: troubleshooting.md

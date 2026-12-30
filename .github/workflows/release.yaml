@@ -24,28 +24,32 @@ jobs:
     name: Release please
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
+    environment: release
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d
+        uses: anthony-spruyt/repo-operator/.github/actions/harden-runner@2f28ebf38280b60883c64829f969c6f74ddec606 # main
         with:
-          egress-policy: audit
+          allowed-endpoints: >-
+            api.github.com:443
+            github.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
 
       # GITHUB_TOKEN cannot open pull requests here, and its pull requests would
       # not trigger the status checks that pr-rules requires. The app also holds
       # the tag-rules bypass needed to create tags.
       - name: Mint app token
         id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
-          client-id: ${{ vars.RELEASE_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          client-id: ${{ secrets.RELEASE_PLEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
 
       - name: Run release-please
         id: release
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           token: ${{ steps.app-token.outputs.token }}
           config-file: release-please-config.json
@@ -58,9 +62,9 @@ jobs:
     # -tagged release is the ordinary retry path rather than a special mode.
     if: ${{ startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
-    environment: npm
+    environment: release
     permissions:
-      contents: write
+      contents: read
       id-token: write
     env:
       TAG_NAME: ${{ github.ref_name }}
@@ -69,25 +73,35 @@ jobs:
         working-directory: packages/xfg
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d
+        uses: anthony-spruyt/repo-operator/.github/actions/harden-runner@2f28ebf38280b60883c64829f969c6f74ddec606 # main
         with:
-          egress-policy: audit
+          allowed-endpoints: >-
+            api.github.com:443
+            cafe.github.com:443
+            fulcio.sigstore.dev:443
+            github.com:443
+            registry.npmjs.org:443
+            rekor.sigstore.dev:443
+            release-assets.githubusercontent.com:443
+            results-receiver.actions.githubusercontent.com:443
+            *.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
 
       - name: Mint app token
         id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3
         with:
-          client-id: ${{ vars.RELEASE_CLIENT_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          client-id: ${{ secrets.RELEASE_PLEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_APP_PRIVATE_KEY }}
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.TAG_NAME }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: "npm"
           cache-dependency-path: packages/xfg/package-lock.json
 
@@ -98,7 +112,7 @@ jobs:
         run: npm run build
 
       - name: Update floating major version tag
-        # docs.yaml enumerates these `v{N}` tags to publish versioned docs, and
+        # docs.yaml triggers on this `v{N}` tag to publish versioned docs, and
         # consumers pin `anthony-spruyt/xfg@v6` — dropping this breaks both.
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
@@ -107,8 +121,10 @@ jobs:
           MAJOR=$(echo "${TAG_NAME#v}" | cut -d. -f1)
           COMMIT_SHA=$(gh api "repos/$REPO/git/ref/tags/${TAG_NAME}" --jq '.object.sha')
 
-          # Use git/ref (singular) for exact match — git/refs (plural) does prefix matching
-          CURRENT=$(gh api "repos/$REPO/git/ref/tags/v${MAJOR}" --jq '.object.sha' 2>/dev/null || true)
+          # Use git/ref (singular) for exact match — git/refs (plural) does prefix matching.
+          # On 404 gh prints the error body to stdout, so reset CURRENT rather than `|| true`
+          # or the first release of a new major PATCHes a non-existent ref and 422s.
+          CURRENT=$(gh api "repos/$REPO/git/ref/tags/v${MAJOR}" --jq '.object.sha' 2>/dev/null) || CURRENT=""
 
           if [ "$CURRENT" = "$COMMIT_SHA" ]; then
             echo "v${MAJOR} already at ${COMMIT_SHA}"

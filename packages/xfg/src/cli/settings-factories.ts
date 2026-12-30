@@ -3,12 +3,18 @@ import {
   RepoSettingsProcessor,
   LabelsProcessor,
   CodeScanningProcessor,
+  ActionsProcessor,
   VariablesProcessor,
+  CollaboratorsProcessor,
+  EnvironmentsProcessor,
   GitHubRulesetStrategy,
   GitHubRepoSettingsStrategy,
   GitHubLabelsStrategy,
   GitHubCodeScanningStrategy,
+  GitHubActionsStrategy,
   GitHubVariablesStrategy,
+  GitHubCollaboratorsStrategy,
+  GitHubEnvironmentsStrategy,
 } from "../settings/index.js";
 import { GitHubRepoMetadataProvider } from "../repo/index.js";
 import type { ProcessExecutor } from "../shared/command-executor.js";
@@ -17,7 +23,10 @@ import type {
   RepoSettingsProcessorFactory,
   LabelsProcessorFactory,
   CodeScanningProcessorFactory,
+  ActionsProcessorFactory,
   VariablesProcessorFactory,
+  CollaboratorsProcessorFactory,
+  EnvironmentsProcessorFactory,
   SettingsProcessorFactories,
 } from "./types.js";
 
@@ -58,12 +67,42 @@ export function createDefaultCodeScanningProcessorFactory(
     );
 }
 
+export function createDefaultActionsProcessorFactory(
+  executor: ProcessExecutor
+): ActionsProcessorFactory {
+  const cwd = process.cwd();
+  return () =>
+    new ActionsProcessor(new GitHubActionsStrategy(executor, { cwd }));
+}
+
 export function createDefaultVariablesProcessorFactory(
   executor: ProcessExecutor
 ): VariablesProcessorFactory {
   const cwd = process.cwd();
   return () =>
     new VariablesProcessor(new GitHubVariablesStrategy(executor, { cwd }));
+}
+
+export function createDefaultCollaboratorsProcessorFactory(
+  executor: ProcessExecutor
+): CollaboratorsProcessorFactory {
+  const cwd = process.cwd();
+  return () =>
+    new CollaboratorsProcessor(
+      new GitHubCollaboratorsStrategy(executor, { cwd }),
+      new GitHubRepoMetadataProvider(executor, { cwd })
+    );
+}
+
+export function createDefaultEnvironmentsProcessorFactory(
+  executor: ProcessExecutor
+): EnvironmentsProcessorFactory {
+  const cwd = process.cwd();
+  return () =>
+    new EnvironmentsProcessor(
+      new GitHubEnvironmentsStrategy(executor, { cwd }),
+      new GitHubRepoMetadataProvider(executor, { cwd })
+    );
 }
 
 export function createDefaultFactories(
@@ -79,7 +118,15 @@ export function createDefaultFactories(
     codeScanning:
       overrides?.codeScanning ??
       createDefaultCodeScanningProcessorFactory(executor),
+    actions:
+      overrides?.actions ?? createDefaultActionsProcessorFactory(executor),
     variables:
       overrides?.variables ?? createDefaultVariablesProcessorFactory(executor),
+    collaborators:
+      overrides?.collaborators ??
+      createDefaultCollaboratorsProcessorFactory(executor),
+    environments:
+      overrides?.environments ??
+      createDefaultEnvironmentsProcessorFactory(executor),
   };
 }

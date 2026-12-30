@@ -4,12 +4,18 @@
   "build": {
     "dockerfile": "Dockerfile",
     "args": {
+      "BASE_REGISTRY": "${localEnv:BASE_REGISTRY:docker.io}",
       "NEXUS_URL": "${localEnv:NEXUS_URL}"
     }
   },
   "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
   "containerUser": "vscode",
   "remoteUser": "vscode",
+  "remoteEnv": {
+    "CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT": "1",
+    "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT": "1",
+    "CLAUDE_CODE_PLUGIN_PREFER_HTTPS": "1"
+  },
   "runArgs": [
     "--security-opt",
     "seccomp=${localWorkspaceFolder}/.devcontainer/podman-seccomp.json",
@@ -27,26 +33,41 @@
     "source=${localWorkspaceFolderBasename}-containers,target=/var/lib/containers,type=volume"
   ],
   "features": {
+    "ghcr.io/devcontainers-extra/features/actionlint": {
+      "version": "v1.7.12"
+    },
+    "ghcr.io/eitsupi/devcontainer-features/jq-likes": {
+      "jqVersion": "1.8.2",
+      "yqVersion": "4.55.1",
+      "gojqVersion": "0.12.21"
+    },
     "ghcr.io/devcontainers-extra/features/renovate-cli": {
-      "version": "44.69.8"
+      "version": "45.45.3"
     },
     "ghcr.io/devcontainers/features/azure-cli": {
-      "version": "2.86.0"
+      "version": "2.94.1"
     }
   },
   "initializeCommand": "bash ${localWorkspaceFolder}/.devcontainer/initialize.sh",
   "postCreateCommand": "bash -lc \"cd ${containerWorkspaceFolder} && devcontainer-post-create\"",
+  "waitFor": "postStartCommand",
+  "postStartCommand": "bash -lc \"cd ${containerWorkspaceFolder} && bash .devcontainer/post-start.sh\"",
   "customizations": {
     "vscode": {
       "extensions": [
         "anthropic.claude-code",
         "bierner.markdown-mermaid",
         "blueglassblock.better-json5",
-        "esbenp.prettier-vscode",
+        "jetmartin.bats",
         "mhutchie.git-graph",
+        "nk2552003.forest-ash-theme-vscode",
         "redhat.vscode-yaml",
-        "github.vscode-github-actions"
-      ]
+        "github.vscode-github-actions",
+        "esbenp.prettier-vscode"
+      ],
+      "settings": {
+        "workbench.startupEditor": "none"
+      }
     }
   }
 }

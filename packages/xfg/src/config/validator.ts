@@ -1,15 +1,24 @@
 import type {
+  Config,
   RawConfig,
   RawRootSettings,
   RawRepoSettings,
+  RepoSettings,
   SecretConfig,
 } from "./types.js";
 import { validateFileName } from "./validators/file-validator.js";
 import { isPlainObject } from "../shared/type-guards.js";
 import { ValidationError } from "../shared/errors.js";
-import { validateBranchName } from "../shared/branch-validation.js";
+import { isValidHostname } from "../shared/github-host-policy.js";
+import { isCredentialEnvName } from "../shared/credential-env.js";
+import { validateMergedAi } from "./validators/ai-validator.js";
+import { validatePrOptions } from "./validators/pr-options-validator.js";
+import { assertNoRootInherit } from "./validators/inherit-flag.js";
+import { arrayValues } from "./array-directive.js";
 import {
+  validateDeploymentBranchPolicy,
   validateFileConfigFields,
+  validateMergedCodeScanningSettings,
   validateSettings,
 } from "./validators/shared.js";
 import {
@@ -17,11 +26,35 @@ import {
   validateConditionalGroups,
 } from "./validators/group-validator.js";
 import { validateRepoEntry } from "./validators/repo-entry-validator.js";
+import { validateMergedActionsSettings } from "./validators/actions-validator.js";
 
 const CONFIG_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const VARIABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const VARIABLE_RESERVED_KEYS = new Set(["deleteOrphaned", "inherit"]);
+const SECRET_RESERVED_KEYS = new Set(["deleteOrphaned", "inherit"]);
 const CONFIG_ID_MAX_LENGTH = 64;
+
+function validateNoRootLevelSecrets(config: RawConfig): void {
+  if ((config as unknown as Record<string, unknown>).secrets === undefined) {
+    return;
+  }
+  throw new ValidationError(
+    "Root-level 'secrets' is no longer supported — move it under 'settings.secrets'. " +
+      "Secrets can now also be scoped per group and per repo. " +
+      "See https://anthony-spruyt.github.io/xfg/migration-v7/"
+  );
+}
+
+function collectAllSettings(
+  config: RawConfig
+): (RawRootSettings | RawRepoSettings | undefined)[] {
+  return [
+    config.settings,
+    ...(Array.isArray(config.repos) ? config.repos.map((r) => r.settings) : []),
+    ...Object.values(config.groups ?? {}).map((g) => g.settings),
+    ...(config.conditionalGroups ?? []).map((cg) => cg.settings),
+  ];
+}
 
 function validateConfigId(config: RawConfig): void {
   if (!config.id || typeof config.id !== "string") {
@@ -75,6 +108,18 @@ function validateRootSettings(config: RawConfig): void {
 
   validateSettings(config.settings, "Root");
 
+  for (const block of [
+    "repo",
+    "actions",
+    "codeScanning",
+    "variables",
+    "secrets",
+    "collaborators",
+    "environments",
+  ] as const) {
+    assertNoRootInherit(config.settings[block], block);
+  }
+
   if (config.settings.rulesets && "inherit" in config.settings.rulesets) {
     throw new ValidationError(
       "'inherit' is a reserved key and cannot be used as a ruleset name"
@@ -84,12 +129,6 @@ function validateRootSettings(config: RawConfig): void {
   if (config.settings.labels && "inherit" in config.settings.labels) {
     throw new ValidationError(
       "'inherit' is a reserved key and cannot be used as a label name"
-    );
-  }
-
-  if (config.settings.variables && "inherit" in config.settings.variables) {
-    throw new ValidationError(
-      "'inherit' is not allowed in root-level variables (nothing to inherit from)"
     );
   }
 }
@@ -120,23 +159,9 @@ function validateGithubHosts(config: RawConfig): void {
         `githubHosts entries must be hostnames only, not paths. Got: ${host}`
       );
     }
-  }
-}
-
-function validatePrOptions(config: RawConfig): void {
-  if (config.prOptions?.branch !== undefined) {
-    validateBranchName(config.prOptions.branch);
-  }
-
-  if (config.prOptions?.labels === undefined) return;
-
-  if (!Array.isArray(config.prOptions.labels)) {
-    throw new ValidationError("prOptions.labels must be an array of strings");
-  }
-  for (const label of config.prOptions.labels) {
-    if (typeof label !== "string" || label.length === 0) {
+    if (!isValidHostname(host)) {
       throw new ValidationError(
-        "prOptions.labels entries must be non-empty strings"
+        `githubHosts entries must be hostnames (no userinfo, port, whitespace or trailing dot). Got: ${host}`
       );
     }
   }
@@ -195,11 +220,11 @@ function hasConditionalGroupPR(config: RawConfig): boolean {
   );
 }
 
-/**
- * Validates raw config structure before normalization.
- * @throws ValidationError if validation fails
- */
 export function validateRawConfig(config: RawConfig): void {
+  // Must run before the "nothing to do" check below, or an old secrets-only
+  // config trips the generic error and never sees the migration message.
+  validateNoRootLevelSecrets(config);
+
   validateConfigId(config);
 
   const hasFiles =
@@ -214,8 +239,10 @@ export function validateRawConfig(config: RawConfig): void {
   const hasCondGrpFiles = hasConditionalGroupFiles(config);
   const hasCondGrpSettings = hasConditionalGroupSettingsPresent(config);
   const hasCondGrpPR = hasConditionalGroupPR(config);
-  const hasSecrets =
-    isPlainObject(config.secrets) && Object.keys(config.secrets).length > 0;
+  // config.repos is not confirmed to be an array until further down.
+  const hasRepoSettings =
+    Array.isArray(config.repos) &&
+    config.repos.some((r) => isPlainObject(r.settings));
 
   if (
     !hasFiles &&
@@ -225,12 +252,12 @@ export function validateRawConfig(config: RawConfig): void {
     !hasCondGrpFiles &&
     !hasCondGrpSettings &&
     !hasCondGrpPR &&
-    !hasSecrets
+    !hasRepoSettings
   ) {
     throw new ValidationError(
-      "Config requires at least one of: 'files', 'settings', or 'secrets'. " +
-        "Use 'files' to sync configuration files, 'settings' to manage repository settings, " +
-        "or 'secrets' to manage GitHub Actions secrets."
+      "Config requires at least one of: 'files' or 'settings'. " +
+        "Use 'files' to sync configuration files, or 'settings' to manage repository " +
+        "settings, variables, and secrets."
     );
   }
 
@@ -251,7 +278,7 @@ export function validateRawConfig(config: RawConfig): void {
 
   validateRootSettings(config);
   validateGithubHosts(config);
-  validatePrOptions(config);
+  validatePrOptions(config.prOptions);
   validateGroups(config);
   validateConditionalGroups(config);
 
@@ -260,10 +287,6 @@ export function validateRawConfig(config: RawConfig): void {
   }
 }
 
-/**
- * Validates that config is suitable for the sync command.
- * @throws ValidationError if neither files nor settings are present
- */
 export function validateForSync(config: RawConfig): void {
   const hasRootFiles = config.files && Object.keys(config.files).length > 0;
   const hasGrpFiles = hasGroupFiles(config);
@@ -297,14 +320,7 @@ export function validateForSync(config: RawConfig): void {
     );
   }
 
-  // Validate variable names across all settings
-  const allSettings: (RawRootSettings | RawRepoSettings | undefined)[] = [
-    config.settings,
-    ...config.repos.map((r) => r.settings),
-    ...Object.values(config.groups ?? {}).map((g) => g.settings),
-    ...(config.conditionalGroups ?? []).map((cg) => cg.settings),
-  ];
-  for (const settings of allSettings) {
+  for (const settings of collectAllSettings(config)) {
     if (!settings?.variables) continue;
     const vars = settings.variables as Record<string, unknown>;
 
@@ -328,7 +344,6 @@ export function validateForSync(config: RawConfig): void {
       }
     }
 
-    // Reject duplicate case-insensitive variable names
     const seenVarNames = new Map<string, string>();
     for (const name of Object.keys(settings.variables)) {
       if (VARIABLE_RESERVED_KEYS.has(name)) continue;
@@ -343,115 +358,83 @@ export function validateForSync(config: RawConfig): void {
     }
   }
 
-  // Validate secret names and configs
   validateSecretsConfig(config);
-
-  // Cross-validate: no overlap between global secret names and variable names
-  validateVariableSecretOverlaps(config);
 }
 
-export function validateVariableSecretOverlaps(config: RawConfig): void {
-  if (!config.secrets) return;
+const ENTRY_MAP_META_KEYS = new Set(["deleteOrphaned", "inherit"]);
 
-  const { deleteOrphaned: _, ...secretEntries } = config.secrets;
-  // GitHub treats secret/variable names case-insensitively for collision purposes
-  const secretNames = new Set(
-    Object.keys(secretEntries)
-      .filter((k) => typeof secretEntries[k] !== "boolean")
-      .map((n) => n.toUpperCase())
+function entryNames(map: Record<string, unknown> | undefined): string[] {
+  if (!map) return [];
+  return Object.keys(map).filter(
+    (k) => !ENTRY_MAP_META_KEYS.has(k) && typeof map[k] !== "boolean"
   );
+}
 
+function assertNoOverlap(
+  settings: RepoSettings | undefined,
+  context: string
+): void {
+  const secretNames = new Set(
+    entryNames(settings?.secrets as Record<string, unknown> | undefined).map(
+      (n) => n.toUpperCase()
+    )
+  );
   if (secretNames.size === 0) return;
 
-  // Check root-level variables
-  if (config.settings?.variables) {
-    const {
-      deleteOrphaned: _rd,
-      inherit: _ri,
-      ...rootVarEntries
-    } = config.settings.variables as Record<string, unknown>;
-    const rootVariableNames = Object.keys(rootVarEntries).filter(
-      (k) => typeof rootVarEntries[k] !== "boolean"
+  const overlapping = entryNames(
+    settings?.variables as Record<string, unknown> | undefined
+  ).filter((n) => secretNames.has(n.toUpperCase()));
+
+  if (overlapping.length > 0) {
+    throw new ValidationError(
+      `${context}: ${overlapping.join(", ")} overlap between variables and secrets. ` +
+        "GitHub does not allow variables and secrets with the same name."
     );
-    const overlapping = rootVariableNames.filter((n) =>
-      secretNames.has(n.toUpperCase())
-    );
-    if (overlapping.length > 0) {
-      throw new ValidationError(
-        `${overlapping.join(", ")} overlap between root variables and secrets. ` +
-          "GitHub does not allow variables and secrets with the same name."
-      );
-    }
   }
+}
+
+/**
+ * Cross-validates the MERGED settings of each repo: a variable and a secret with
+ * the same name collide at GitHub, selected-actions fields need an
+ * allowedActions from some layer, and the fields of `prOptions.ai` must make a
+ * valid provider together. Must run post-normalize — a per-layer check
+ * misses a root secret colliding with a repo variable.
+ */
+export function validateNormalizedConfig(config: Config): void {
+  // config.repos never covers a root-only collision when repos is empty.
+  assertNoOverlap(config.settings, "Root settings");
 
   for (const repo of config.repos) {
-    const {
-      deleteOrphaned: _d,
-      inherit: _i,
-      ...varEntries
-    } = (repo.settings?.variables ?? {}) as Record<string, unknown>;
-    const variableNames = Object.keys(varEntries).filter(
-      (k) => typeof varEntries[k] !== "boolean"
+    assertNoOverlap(repo.settings, `Repo '${repo.git}'`);
+    validateMergedActionsSettings(repo.settings?.actions, `Repo '${repo.git}'`);
+    validateMergedCodeScanningSettings(
+      repo.settings?.codeScanning,
+      `Repo '${repo.git}'`
     );
-    const overlapping = variableNames.filter((n) =>
-      secretNames.has(n.toUpperCase())
+    validateMergedEnvironments(repo.settings, `Repo '${repo.git}'`);
+    validateMergedAi(repo.prOptions?.ai, `Repo '${repo.git}'`);
+  }
+}
+
+function validateMergedEnvironments(
+  settings: RepoSettings | undefined,
+  context: string
+): void {
+  for (const [name, environment] of Object.entries(
+    settings?.environments ?? {}
+  )) {
+    if (!isPlainObject(environment) || !environment.deploymentBranchPolicy) {
+      continue;
+    }
+    validateDeploymentBranchPolicy(
+      environment.deploymentBranchPolicy,
+      `${context}: environment '${name}'`
     );
-    if (overlapping.length > 0) {
-      throw new ValidationError(
-        `Repo '${repo.git}': ${overlapping.join(", ")} overlap between variables and secrets. ` +
-          "GitHub does not allow variables and secrets with the same name."
-      );
-    }
   }
+}
 
-  // Check group-level variables
-  if (isPlainObject(config.groups)) {
-    for (const [groupName, group] of Object.entries(config.groups)) {
-      if (!group.settings?.variables) continue;
-      const {
-        deleteOrphaned: _gd,
-        inherit: _gi,
-        ...groupVarEntries
-      } = group.settings.variables as Record<string, unknown>;
-      const groupVariableNames = Object.keys(groupVarEntries).filter(
-        (k) => typeof groupVarEntries[k] !== "boolean"
-      );
-      const overlapping = groupVariableNames.filter((n) =>
-        secretNames.has(n.toUpperCase())
-      );
-      if (overlapping.length > 0) {
-        throw new ValidationError(
-          `Group '${groupName}': ${overlapping.join(", ")} overlap between variables and secrets. ` +
-            "GitHub does not allow variables and secrets with the same name."
-        );
-      }
-    }
-  }
-
-  // Check conditional group-level variables
-  if (Array.isArray(config.conditionalGroups)) {
-    for (let i = 0; i < config.conditionalGroups.length; i++) {
-      const cg = config.conditionalGroups[i];
-      if (!cg.settings?.variables) continue;
-      const {
-        deleteOrphaned: _cd,
-        inherit: _ci,
-        ...cgVarEntries
-      } = cg.settings.variables as Record<string, unknown>;
-      const cgVariableNames = Object.keys(cgVarEntries).filter(
-        (k) => typeof cgVarEntries[k] !== "boolean"
-      );
-      const overlapping = cgVariableNames.filter((n) =>
-        secretNames.has(n.toUpperCase())
-      );
-      if (overlapping.length > 0) {
-        throw new ValidationError(
-          `Conditional group ${i}: ${overlapping.join(", ")} overlap between variables and secrets. ` +
-            "GitHub does not allow variables and secrets with the same name."
-        );
-      }
-    }
-  }
+function hasKeys(value: object | false | undefined): boolean {
+  return !!value && Object.keys(value).length > 0;
 }
 
 export function hasActionableSettings(
@@ -466,7 +449,7 @@ export function hasActionableSettings(
     return true;
   }
 
-  if (settings.repo && Object.keys(settings.repo).length > 0) {
+  if (hasKeys(settings.repo)) {
     return true;
   }
 
@@ -481,6 +464,10 @@ export function hasActionableSettings(
     return true;
   }
 
+  if (hasKeys(settings.actions)) {
+    return true;
+  }
+
   if (settings.variables) {
     const {
       deleteOrphaned,
@@ -492,6 +479,27 @@ export function hasActionableSettings(
     }
   }
 
+  if (
+    settings.collaborators &&
+    ((arrayValues(settings.collaborators.users) ?? []).length > 0 ||
+      settings.collaborators.deleteOrphaned === true)
+  ) {
+    return true;
+  }
+
+  // An environment holding only secrets still needs `xfg sync` to create it.
+  if (
+    settings.environments &&
+    (settings.environments.deleteOrphaned === true ||
+      Object.entries(settings.environments).some(
+        ([name, env]) => name !== "inherit" && isPlainObject(env)
+      ))
+  ) {
+    return true;
+  }
+
+  // Secrets are deliberately absent: `xfg sync` must never process them.
+  // A secrets-only config leaves `xfg sync` with nothing to do.
   return false;
 }
 
@@ -528,32 +536,31 @@ function validateSecretEntry(name: string, config: SecretConfig): void {
       `Secret '${name}' requires an 'env' field (string) specifying the environment variable source.`
     );
   }
+  if (isCredentialEnvName(config.env)) {
+    throw new ValidationError(
+      `Secret '${name}' cannot use '${config.env}' as its source: it is a credential xfg uses for authentication.`
+    );
+  }
 }
 
-export function validateSecretsConfig(config: RawConfig): void {
-  if (!config.secrets) return;
+function validateSecretsLayer(secrets: Record<string, unknown>): void {
+  const { deleteOrphaned, inherit } = secrets;
 
-  const { deleteOrphaned, ...entries } = config.secrets;
-
-  // Reject 'deleteOrphaned' used as a secret name (it's a reserved peer key)
   if (deleteOrphaned !== undefined && typeof deleteOrphaned !== "boolean") {
     throw new ValidationError(
       "'deleteOrphaned' is a reserved key in secrets config and cannot be used as a secret name."
     );
   }
 
-  // Reject boolean true — only false (opt-out) is valid
-  for (const [name, value] of Object.entries(entries)) {
-    if (value === true) {
-      throw new ValidationError(
-        `Secret '${name}' is set to true, which is not valid. Use false to opt out, or provide a SecretConfig object.`
-      );
-    }
+  if (inherit !== undefined && typeof inherit !== "boolean") {
+    throw new ValidationError(
+      "'inherit' is a reserved key in secrets config and cannot be used as a secret name."
+    );
   }
 
-  // Reject duplicate case-insensitive secret names
   const seen = new Map<string, string>();
-  for (const name of Object.keys(entries)) {
+  for (const name of Object.keys(secrets)) {
+    if (SECRET_RESERVED_KEYS.has(name)) continue;
     const upper = name.toUpperCase();
     const existing = seen.get(upper);
     if (existing) {
@@ -564,8 +571,21 @@ export function validateSecretsConfig(config: RawConfig): void {
     seen.set(upper, name);
   }
 
-  for (const [name, value] of Object.entries(entries)) {
+  for (const [name, value] of Object.entries(secrets)) {
+    if (SECRET_RESERVED_KEYS.has(name)) continue;
     if (typeof value === "boolean") continue;
     validateSecretEntry(name, value as SecretConfig);
+  }
+}
+
+export function validateSecretsConfig(config: RawConfig): void {
+  for (const settings of collectAllSettings(config)) {
+    if (settings?.secrets) {
+      validateSecretsLayer(settings.secrets as Record<string, unknown>);
+    }
+    for (const [name, env] of Object.entries(settings?.environments ?? {})) {
+      if (name === "inherit" || !isPlainObject(env) || !env.secrets) continue;
+      validateSecretsLayer(env.secrets as Record<string, unknown>);
+    }
   }
 }

@@ -1,11 +1,13 @@
 import {
+  applyInherit,
   deepMerge,
   stripMergeDirectives,
   createMergeContext,
   isTextContent,
   mergeTextContent,
 } from "./merge.js";
-import type { ArrayMergeStrategy } from "./merge.js";
+import type { ArrayMergeStrategy } from "./array-directive.js";
+import { dropRepeatedItems } from "./drop-repeated-items.js";
 import { interpolateContent } from "./env.js";
 import type {
   RawConfig,
@@ -15,7 +17,11 @@ import type {
   RepoConfig,
   FileContent,
   ContentValue,
+  AiConfig,
   PRMergeOptions,
+  RawAiConfig,
+  RawPRMergeOptions,
+  RepoPROptions,
   RepoSettings,
   RawRootSettings,
   RawRepoConfig,
@@ -26,6 +32,15 @@ import type {
   Ruleset,
   Label,
   GitHubRepoSettings,
+  ActionsSettings,
+  CodeScanningSettings,
+  RawCodeScanningSettings,
+  CollaboratorsConfig,
+  RawCollaboratorsConfig,
+  EnvironmentConfig,
+  EnvironmentsConfig,
+  RawEnvironmentConfig,
+  RawDeploymentBranchPolicy,
 } from "./types.js";
 import { expandRepoGroups } from "./extends-resolver.js";
 
@@ -33,11 +48,11 @@ import { expandRepoGroups } from "./extends-resolver.js";
  * Clone content, stripping merge directives from object content.
  * Text content is cloned as-is since it has no merge directives.
  */
-function cloneContent(content: ContentValue): ContentValue {
+function cloneContent(content: ContentValue, fileName: string): ContentValue {
   if (isTextContent(content)) {
     return structuredClone(content);
   }
-  return stripMergeDirectives(structuredClone(content));
+  return stripMergeDirectives(structuredClone(content), fileName);
 }
 
 /**
@@ -47,36 +62,37 @@ function cloneContent(content: ContentValue): ContentValue {
  * or root file with no content and no repo override).
  */
 function resolveFileContent(
+  fileName: string,
   rootContent: ContentValue | undefined,
   repoOverride: RawRepoFileOverride | undefined,
   mergeStrategy: ArrayMergeStrategy
 ): ContentValue | null {
-  // Override mode: use only repo content
   if (repoOverride?.override) {
     return repoOverride.content !== undefined
-      ? cloneContent(repoOverride.content)
+      ? cloneContent(repoOverride.content, fileName)
       : null;
   }
 
-  // Root has no content — use repo content if provided, otherwise empty
   if (rootContent === undefined) {
-    return repoOverride?.content ? cloneContent(repoOverride.content) : null;
+    return repoOverride?.content
+      ? cloneContent(repoOverride.content, fileName)
+      : null;
   }
 
-  // No repo override — use root content as-is
   if (!repoOverride?.content) {
-    return structuredClone(rootContent);
+    return cloneContent(rootContent, fileName);
   }
 
-  // Both exist — merge
-  return mergeContentPair(rootContent, repoOverride.content, mergeStrategy);
+  return mergeContentPair(
+    fileName,
+    rootContent,
+    repoOverride.content,
+    mergeStrategy
+  );
 }
 
-/**
- * Merge two content values using the appropriate strategy.
- * Handles text+text, object+object, and type mismatch cases.
- */
 function mergeContentPair(
+  fileName: string,
   base: ContentValue,
   overlay: ContentValue,
   strategy: ArrayMergeStrategy
@@ -85,29 +101,21 @@ function mergeContentPair(
     return mergeTextContent(base, overlay, strategy);
   }
   if (!isTextContent(base) && !isTextContent(overlay)) {
-    const ctx = createMergeContext(strategy);
+    const ctx = createMergeContext(strategy, fileName);
     const merged = deepMerge(
       structuredClone(base),
       overlay as Record<string, unknown>,
       ctx
     );
-    return stripMergeDirectives(merged);
+    return stripMergeDirectives(merged, fileName);
   }
-  // Type mismatch — overlay wins
-  return overlay;
+  return cloneContent(overlay, fileName);
 }
 
-/**
- * Checks whether an object's `inherit` property is not explicitly set to false.
- * Replaces the repeated `(x )?.inherit !== false` pattern.
- */
 function shouldInherit(obj: { inherit?: boolean } | undefined): boolean {
   return obj?.inherit !== false;
 }
 
-/**
- * Normalizes header to array format.
- */
 function normalizeHeader(
   header: string | string[] | undefined
 ): string[] | undefined {
@@ -116,40 +124,118 @@ function normalizeHeader(
   return header;
 }
 
-/**
- * Merges PR options: per-repo overrides global defaults.
- * Returns undefined if no options are set.
- */
+const PR_OPTIONS_LOCATION = "prOptions";
+
+// lastAi remembers the ai object hidden by `ai: false` so a later `ai: true` can re-enable it.
+type MergedPROptions = PRMergeOptions & { lastAi?: AiConfig };
+
+function mergeAi(
+  base: boolean | AiConfig | undefined,
+  overlay: boolean | RawAiConfig | undefined
+): boolean | AiConfig | undefined {
+  if (typeof overlay !== "object" || overlay === null) return overlay ?? base;
+  const layer = applyInherit(
+    typeof base === "object" ? (base as Record<string, unknown>) : undefined,
+    overlay as Record<string, unknown>
+  );
+  return deepMerge(
+    layer.base,
+    layer.overlay,
+    createMergeContext("replace", `${PR_OPTIONS_LOCATION}.ai`)
+  ) as AiConfig;
+}
+
 function mergePROptions(
-  global: PRMergeOptions | undefined,
-  perRepo: PRMergeOptions | undefined
-): PRMergeOptions | undefined {
+  global: MergedPROptions | undefined,
+  perRepo: RawPRMergeOptions | undefined
+): MergedPROptions | undefined {
   if (!global && !perRepo) return undefined;
-  if (!global) return perRepo;
   if (!perRepo) return global;
 
-  const merged = { ...global, ...perRepo };
+  const layer = applyInherit(
+    global as Record<string, unknown> | undefined,
+    perRepo as Record<string, unknown>
+  );
+  const base = layer.base as MergedPROptions;
+  const overlay = layer.overlay as RawPRMergeOptions;
+  const lastAi = typeof base.ai === "object" ? base.ai : base.lastAi;
+  const { ai: _baseAi, lastAi: _baseLastAi, ...baseRest } = base;
+  const { ai: _overlayAi, ...overlayRest } = overlay;
+  const merged: MergedPROptions = {
+    ...base,
+    ...overlay,
+    ai: mergeAi(base.ai, overlay.ai),
+    lastAi: undefined,
+    ...deepMerge(
+      baseRest,
+      overlayRest,
+      createMergeContext("replace", PR_OPTIONS_LOCATION)
+    ),
+  };
+  if (merged.ai === true && lastAi) merged.ai = lastAi;
+  if (merged.ai === false) merged.lastAi = lastAi;
   const result = Object.fromEntries(
     Object.entries(merged).filter(([, v]) => v !== undefined)
-  ) as PRMergeOptions;
+  ) as MergedPROptions;
 
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
-/**
- * Deep merges two rulesets: per-repo values override root values.
- */
+function finalizePROptions(
+  prOptions: MergedPROptions | undefined
+): RepoPROptions | undefined {
+  const normalized = normalizeAiOption(prOptions);
+  if (normalized === undefined) return undefined;
+  return dropRepeatedItems(
+    stripMergeDirectives(
+      normalized as Record<string, unknown>,
+      PR_OPTIONS_LOCATION
+    )
+  ) as RepoPROptions;
+}
+
+function normalizeAiOption(
+  prOptions: MergedPROptions | undefined
+): RepoPROptions | undefined {
+  if (prOptions === undefined) return undefined;
+  const { ai, lastAi: _lastAi, ...rest } = prOptions;
+  if (ai === true) return { ...rest, ai: { provider: "anthropic" } };
+  if (ai) {
+    const { fallback, ...primary } = ai;
+    return {
+      ...rest,
+      ai: {
+        ...primary,
+        provider: primary.provider ?? "anthropic",
+        ...(fallback
+          ? {
+              fallback: {
+                ...fallback,
+                provider: fallback.provider ?? "anthropic",
+              },
+            }
+          : {}),
+      },
+    };
+  }
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
+function rulesetLocation(name: string): string {
+  return `ruleset '${name}'`;
+}
+
 function mergeRuleset(
+  name: string,
   root: Ruleset | undefined,
   perRepo: Ruleset | undefined
 ): Ruleset {
   if (!root) return structuredClone(perRepo ?? {});
   if (!perRepo) return structuredClone(root);
 
-  // Deep merge using the existing merge utility with replace strategy.
   // deepMerge operates on Record<string, unknown> — the cast is safe because
   // merging two Ruleset-shaped objects preserves the Ruleset structure.
-  const ctx = createMergeContext("replace");
+  const ctx = createMergeContext("replace", rulesetLocation(name));
   return deepMerge(
     structuredClone(root) as Record<string, unknown>,
     perRepo as Record<string, unknown>,
@@ -157,60 +243,8 @@ function mergeRuleset(
   ) as Ruleset;
 }
 
-/**
- * Label map from config: each key is a label name mapped to a Label config
- * or `false` to opt out. The special `inherit` key controls whether parent
- * labels are inherited (defaults to true).
- *
- * The index signature accommodates both label entries and the boolean
- * `inherit` flag to avoid a type intersection conflict.
- */
-interface LabelMap {
-  inherit?: boolean;
-  [key: string]: Label | false | boolean | undefined;
-}
-
-function mergeLabels(
-  rootLabels: LabelMap | undefined,
-  repoLabels: LabelMap | undefined
-): Record<string, Label> | undefined {
-  if (!rootLabels && !repoLabels) return undefined;
-
-  const root: LabelMap = rootLabels ?? {};
-  const repo: LabelMap = repoLabels ?? {};
-  const inheritLabels = shouldInherit(repo);
-
-  const allLabelNames = new Set([
-    ...Object.keys(root).filter((name) => name !== "inherit"),
-    ...Object.keys(repo).filter((name) => name !== "inherit"),
-  ]);
-
-  if (allLabelNames.size === 0) return undefined;
-
-  const result: Record<string, Label> = {};
-  for (const name of allLabelNames) {
-    const rootLabel = root[name];
-    const repoLabel = repo[name];
-
-    if (repoLabel === false) continue;
-    if (!inheritLabels && !repoLabel && rootLabel) continue;
-
-    const base: Partial<Label> =
-      rootLabel && typeof rootLabel === "object" ? rootLabel : {};
-    const overlay: Partial<Label> =
-      repoLabel && typeof repoLabel === "object" ? repoLabel : {};
-    const color = (overlay.color ?? base.color ?? "")
-      .replace(/^#/, "")
-      .toLowerCase();
-    const merged: Label = { ...base, ...overlay, color };
-    result[name] = merged;
-  }
-
-  return Object.keys(result).length > 0 ? result : undefined;
-}
-
-// GitHub treats variable names case-insensitively; overlay keys win over base keys with same name but different casing.
-function mergeVariablesCaseInsensitive(
+// GitHub treats variable and secret names case-insensitively; overlay keys win over base keys with same name but different casing.
+function mergeCaseInsensitiveEntries(
   base: Record<string, unknown>,
   overlay: Record<string, unknown>
 ): Record<string, unknown> {
@@ -231,164 +265,447 @@ function mergeVariablesCaseInsensitive(
   return result;
 }
 
+const ENTRY_MAP_META_KEYS = new Set(["inherit", "deleteOrphaned"]);
+
+function stripEntryMapMetaKeys(
+  entries: Record<string, unknown>
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(entries)) {
+    if (ENTRY_MAP_META_KEYS.has(name)) continue;
+    result[name] = value;
+  }
+  return result;
+}
+
 /**
- * Merges settings: per-repo settings deep merge with root settings.
- * Returns undefined if no settings are defined.
+ * Merges one name-keyed settings entry map (variables or secrets) over another.
+ * `deleteOrphaned` is an ordinary field resolved innermost-wins, so `inherit: false`
+ * drops an inherited one along with the inherited entries.
  */
+function mergeEntryMapLayer(
+  base: Record<string, unknown> | undefined,
+  overlay: Record<string, unknown> | undefined
+): Record<string, unknown> {
+  const baseEntries = base ?? {};
+  const overlayEntries = overlay ?? {};
+
+  const inheriting = overlayEntries.inherit !== false;
+  let effectiveDeleteOrphaned = overlayEntries.deleteOrphaned;
+  if (effectiveDeleteOrphaned === undefined && inheriting) {
+    effectiveDeleteOrphaned = baseEntries.deleteOrphaned;
+  }
+
+  const inherited = inheriting ? stripEntryMapMetaKeys(baseEntries) : {};
+
+  const merged = mergeCaseInsensitiveEntries(
+    inherited,
+    stripEntryMapMetaKeys(overlayEntries)
+  );
+
+  const result: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(merged)) {
+    if (value !== false) {
+      result[name] = value;
+    }
+  }
+
+  if (effectiveDeleteOrphaned !== undefined) {
+    result.deleteOrphaned = effectiveDeleteOrphaned;
+  }
+
+  return result;
+}
+
+/** deleteOrphaned alone is not actionable, so an entry-less map collapses to undefined. */
+function dropEntryMapIfEmpty(
+  merged: Record<string, unknown>
+): Record<string, unknown> | undefined {
+  const { deleteOrphaned, ...entries } = merged;
+  if (Object.keys(entries).length === 0 && !deleteOrphaned) return undefined;
+  return merged;
+}
+
+const COLLABORATORS_LOCATION = "settings.collaborators";
+
+function dedupeUsers(users: string[]): string[] {
+  const seen = new Set<string>();
+  return users.filter((user) => {
+    const key = user.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function mergeCollaboratorsLayer(
+  base: RawCollaboratorsConfig | undefined,
+  overlay: RawCollaboratorsConfig
+): RawCollaboratorsConfig {
+  return mergeObjectLayer(
+    base as Record<string, unknown> | undefined,
+    overlay as Record<string, unknown>,
+    COLLABORATORS_LOCATION
+  ) as RawCollaboratorsConfig;
+}
+
+function finalizeCollaborators(
+  merged: RawCollaboratorsConfig
+): CollaboratorsConfig | undefined {
+  const { users, deleteOrphaned } = stripMergeDirectives(
+    { ...merged },
+    COLLABORATORS_LOCATION
+  ) as CollaboratorsConfig;
+  const deduped = dedupeUsers(users ?? []);
+  if (deduped.length === 0 && deleteOrphaned === undefined) return undefined;
+  return deleteOrphaned === undefined
+    ? { users: deduped }
+    : { users: deduped, deleteOrphaned };
+}
+
+/**
+ * Merges one environment layer over another: a set `deploymentBranchPolicy`
+ * merges field by field, `false` clears it, and secrets merge like repo secrets.
+ */
+function mergeEnvironmentLayer(
+  base: RawEnvironmentConfig | false | undefined,
+  overlay: RawEnvironmentConfig,
+  name: string
+): RawEnvironmentConfig {
+  const inherited = base === false ? undefined : base;
+  const result: RawEnvironmentConfig = {};
+
+  const policy = mergePolicyLayer(
+    inherited?.deploymentBranchPolicy,
+    overlay.deploymentBranchPolicy,
+    environmentLocation(name)
+  );
+  if (policy !== undefined) {
+    result.deploymentBranchPolicy = policy;
+  }
+
+  if (inherited?.secrets || overlay.secrets) {
+    result.secrets = mergeEntryMapLayer(
+      inherited?.secrets,
+      overlay.secrets
+    ) as RawEnvironmentConfig["secrets"];
+  }
+
+  return result;
+}
+
+type PolicyLayer = RawDeploymentBranchPolicy | false | undefined;
+
+function mergePolicyLayer(
+  base: PolicyLayer,
+  overlay: PolicyLayer,
+  location: string
+): PolicyLayer {
+  if (overlay === undefined) return structuredClone(base);
+  if (overlay === false) return false;
+  return mergeObjectLayer(
+    base as ObjectLayer,
+    structuredClone(overlay) as Record<string, unknown>,
+    location
+  ) as RawDeploymentBranchPolicy;
+}
+
+function environmentLocation(name: string): string {
+  return `environment '${name}'`;
+}
+
+function finalizeEnvironment(
+  name: string,
+  env: RawEnvironmentConfig
+): EnvironmentConfig {
+  const result: EnvironmentConfig = {};
+  if (env.deploymentBranchPolicy) {
+    result.deploymentBranchPolicy = stripBlock(
+      structuredClone(env.deploymentBranchPolicy),
+      environmentLocation(name)
+    );
+  }
+  const secrets = dropEntryMapIfEmpty(
+    mergeEntryMapLayer(undefined, env.secrets)
+  );
+  if (secrets) {
+    result.secrets = secrets as EnvironmentConfig["secrets"];
+  }
+  return result;
+}
+
+// Matches the entries mergeNamedEntries acts on; anything else is ignored there.
+function isMergeableEntry(entry: unknown): boolean {
+  return entry === false || (typeof entry === "object" && entry !== null);
+}
+
+// GitHub environment names are case-insensitive; base entries take the overlay's spelling so they merge.
+type RawEnvironments = NonNullable<RawRepoSettings["environments"]>;
+
+/** `deleteOrphaned` resolves innermost-wins like the entry maps; `inherit: false` drops an inherited one. */
+function mergeEnvironmentEntries(
+  base: RawRootSettings["environments"],
+  overlay: RawEnvironments
+): NonNullable<RawRootSettings["environments"]> {
+  const { deleteOrphaned: baseDeleteOrphaned, ...baseEnvs } = base ?? {};
+  const { deleteOrphaned: overlayDeleteOrphaned, ...overlayEnvs } = overlay;
+
+  const overlayNames = new Map<string, string>();
+  for (const [name, entry] of Object.entries(overlayEnvs)) {
+    if (name !== "inherit" && isMergeableEntry(entry)) {
+      overlayNames.set(name.toLowerCase(), name);
+    }
+  }
+
+  const rekeyed: Record<string, RawEnvironmentConfig | false> = {};
+  for (const [name, env] of Object.entries(baseEnvs)) {
+    rekeyed[overlayNames.get(name.toLowerCase()) ?? name] = env;
+  }
+
+  const result: NonNullable<RawRootSettings["environments"]> =
+    mergeNamedEntries<RawEnvironmentConfig>(
+      rekeyed,
+      overlayEnvs,
+      mergeEnvironmentLayer
+    );
+  const deleteOrphaned =
+    overlayDeleteOrphaned ??
+    (shouldInherit(overlay) ? baseDeleteOrphaned : undefined);
+  if (deleteOrphaned !== undefined) {
+    result.deleteOrphaned = deleteOrphaned;
+  }
+  return result;
+}
+
+interface BlockMerger<K extends keyof RawRepoSettings> {
+  merge(
+    base: RawRootSettings[K],
+    overlay: NonNullable<RawRepoSettings[K]>
+  ): RawRootSettings[K];
+  finalize(merged: NonNullable<RawRootSettings[K]>): RepoSettings[K];
+}
+
+function stripBlock<T extends object>(block: T, location: string): T {
+  return stripMergeDirectives(block as Record<string, unknown>, location) as T;
+}
+
+type ObjectLayer = Record<string, unknown> | false | undefined;
+
+function mergeObjectLayer(
+  base: ObjectLayer,
+  overlay: Record<string, unknown>,
+  location: string
+): Record<string, unknown> {
+  const layer = applyInherit(base, overlay);
+  return deepMerge(
+    layer.base,
+    layer.overlay,
+    createMergeContext("replace", location)
+  );
+}
+
+function objectBlock<T extends object, Raw extends object = T>(
+  location: string
+) {
+  return {
+    merge: (
+      base: Raw | false | undefined,
+      overlay: Raw | false
+    ): Raw | false =>
+      overlay === false
+        ? false
+        : (mergeObjectLayer(
+            base as ObjectLayer,
+            overlay as Record<string, unknown>,
+            location
+          ) as Raw),
+    finalize: (merged: Raw | false): T | undefined =>
+      merged === false
+        ? undefined
+        : (stripBlock(merged, location) as unknown as T),
+  };
+}
+
+const entryMapBlock = {
+  merge: (
+    base: Record<string, unknown> | undefined,
+    overlay: Record<string, unknown>
+  ) => mergeEntryMapLayer(base, overlay),
+  finalize: (merged: Record<string, unknown>) =>
+    dropEntryMapIfEmpty(mergeEntryMapLayer(undefined, merged)),
+};
+
+function finalizeRulesets(
+  merged: Record<string, Ruleset | false>
+): Record<string, Ruleset> | undefined {
+  const result: Record<string, Ruleset> = {};
+  for (const [name, ruleset] of Object.entries(merged)) {
+    if (name === "inherit" || !ruleset || typeof ruleset !== "object") continue;
+    result[name] = stripMergeDirectives(
+      ruleset as Record<string, unknown>,
+      rulesetLocation(name)
+    ) as Ruleset;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function labelLocation(name: string): string {
+  return `label '${name}'`;
+}
+
+function finalizeLabels(
+  merged: Record<string, Label | false>
+): Record<string, Label> | undefined {
+  const result: Record<string, Label> = {};
+  for (const [name, label] of Object.entries(merged)) {
+    if (name === "inherit" || !label || typeof label !== "object") continue;
+    const stripped = stripBlock(label, labelLocation(name));
+    const color = (stripped.color ?? "").replace(/^#/, "").toLowerCase();
+    result[name] = { ...stripped, color };
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function finalizeEnvironments(
+  merged: NonNullable<RawRootSettings["environments"]>
+): EnvironmentsConfig | undefined {
+  const { deleteOrphaned, ...entries } = merged;
+
+  const result: EnvironmentsConfig = {};
+  for (const [name, entry] of Object.entries(entries)) {
+    if (name === "inherit" || entry === false) continue;
+    result[name] = finalizeEnvironment(name, entry);
+  }
+  if (Object.keys(result).length === 0 && deleteOrphaned !== true) {
+    return undefined;
+  }
+  if (deleteOrphaned !== undefined) {
+    result.deleteOrphaned = deleteOrphaned;
+  }
+  return result;
+}
+
+const codeScanningBlock = objectBlock<
+  CodeScanningSettings,
+  RawCodeScanningSettings
+>("settings.codeScanning");
+
+// Key order is the order of keys in the normalized settings
+const BLOCKS: { [K in keyof RawRepoSettings]-?: BlockMerger<K> } = {
+  rulesets: {
+    merge: (base, overlay) =>
+      mergeNamedEntries(base, overlay, (existing, entry, name) =>
+        existing && typeof existing === "object"
+          ? mergeRuleset(name, existing, entry)
+          : structuredClone(entry)
+      ),
+    finalize: finalizeRulesets,
+  },
+  deleteOrphaned: {
+    merge: (_base, overlay) => overlay,
+    finalize: (merged) => merged,
+  },
+  repo: objectBlock<GitHubRepoSettings>("settings.repo"),
+  labels: {
+    merge: (base, overlay) =>
+      mergeNamedEntries(
+        base,
+        overlay,
+        (existing, entry, name) =>
+          deepMerge(
+            existing && typeof existing === "object" ? { ...existing } : {},
+            entry as unknown as Record<string, unknown>,
+            createMergeContext("replace", labelLocation(name))
+          ) as unknown as Label
+      ),
+    finalize: finalizeLabels,
+  },
+  // state is required; validateNormalizedConfig checks it after the merge
+  codeScanning: {
+    merge: codeScanningBlock.merge,
+    finalize: (merged) => {
+      const block = codeScanningBlock.finalize(merged);
+      return block?.state === "not-configured" ? { state: block.state } : block;
+    },
+  },
+  actions: objectBlock<ActionsSettings>("settings.actions"),
+  variables: entryMapBlock as BlockMerger<"variables">,
+  secrets: entryMapBlock as BlockMerger<"secrets">,
+  collaborators: {
+    merge: mergeCollaboratorsLayer,
+    finalize: finalizeCollaborators,
+  },
+  environments: {
+    merge: mergeEnvironmentEntries,
+    finalize: finalizeEnvironments,
+  },
+};
+
+const BLOCK_KEYS = Object.keys(BLOCKS) as Array<keyof RawRepoSettings>;
+
+interface UntypedBlock {
+  merge(base: unknown, overlay: unknown): unknown;
+  finalize(merged: unknown): unknown;
+}
+
+function mergeBlock(
+  key: keyof RawRepoSettings,
+  result: RawRootSettings,
+  overlay: RawRepoSettings
+): void {
+  const value = overlay[key];
+  if (value === undefined || value === null) return;
+  const slots = result as Record<string, unknown>;
+  slots[key] = (BLOCKS[key] as UntypedBlock).merge(slots[key], value);
+}
+
+function finalizeBlock(
+  key: keyof RawRepoSettings,
+  merged: RawRootSettings,
+  result: RepoSettings
+): void {
+  const value = merged[key];
+  if (value === undefined || value === null) return;
+  const final = (BLOCKS[key] as UntypedBlock).finalize(value);
+  if (final !== undefined) {
+    (result as Record<string, unknown>)[key] = dropRepeatedItems(final);
+  }
+}
+
+function mergeRawSettings(
+  base: RawRootSettings | undefined,
+  overlay: RawRepoSettings | undefined
+): RawRootSettings | undefined {
+  if (!base && !overlay) return undefined;
+  if (!overlay) return structuredClone(base);
+
+  const result: RawRootSettings = base ? structuredClone(base) : {};
+  for (const key of BLOCK_KEYS) mergeBlock(key, result, overlay);
+  return result;
+}
+
 export function mergeSettings(
   root: RawRootSettings | undefined,
   perRepo: RawRepoSettings | undefined
 ): RepoSettings | undefined {
-  if (!root && !perRepo) return undefined;
+  const merged = mergeRawSettings(root, perRepo);
+  if (!merged) return undefined;
 
   const result: RepoSettings = {};
-
-  // Merge rulesets by name - each ruleset is deep merged
-  const rootRulesets = root?.rulesets ?? {};
-  const repoRulesets = perRepo?.rulesets ?? {};
-
-  const inheritRulesets = shouldInherit(repoRulesets);
-
-  const allRulesetNames = new Set([
-    ...Object.keys(rootRulesets).filter((name) => name !== "inherit"),
-    ...Object.keys(repoRulesets).filter((name) => name !== "inherit"),
-  ]);
-
-  if (allRulesetNames.size > 0) {
-    result.rulesets = {};
-    for (const name of allRulesetNames) {
-      const rootRuleset = rootRulesets[name];
-      const repoRuleset = repoRulesets[name];
-
-      // Skip if repo explicitly opts out of this ruleset
-      if (repoRuleset === false) {
-        continue;
-      }
-
-      // Skip root rulesets if inherit: false (unless repo has override)
-      if (!inheritRulesets && !repoRuleset && rootRuleset) {
-        continue;
-      }
-
-      const merged = mergeRuleset(
-        rootRuleset as Ruleset | undefined,
-        repoRuleset as Ruleset | undefined
-      );
-      result.rulesets[name] = stripMergeDirectives(
-        merged as Record<string, unknown>
-      ) as Ruleset;
-    }
-
-    // Clean up empty rulesets object
-    if (Object.keys(result.rulesets).length === 0) {
-      delete result.rulesets;
-    }
-  }
-
-  // deleteOrphaned: per-repo overrides root
-  const deleteOrphaned =
-    perRepo?.deleteOrphaned !== undefined
-      ? perRepo.deleteOrphaned
-      : root?.deleteOrphaned;
-  if (deleteOrphaned !== undefined) {
-    result.deleteOrphaned = deleteOrphaned;
-  }
-
-  // Merge repo settings: per-repo overrides root (shallow merge)
-  // repo: false means opt out of all root repo settings
-  if (perRepo?.repo === false) {
-    // Opt-out: don't include any repo settings
-  } else {
-    const rootRepo = root?.repo;
-    const perRepoRepo = perRepo?.repo;
-    if (rootRepo || perRepoRepo) {
-      result.repo = {
-        ...(rootRepo === false ? {} : rootRepo),
-        ...perRepoRepo,
-      } as GitHubRepoSettings;
-    }
-  }
-
-  // Merge labels by name
-  const mergedLabels = mergeLabels(root?.labels, perRepo?.labels);
-  if (mergedLabels) {
-    result.labels = mergedLabels;
-  }
-
-  // Merge code scanning: per-repo fully replaces root (not shallow merge).
-  // Unlike `repo` settings (which shallow-merge via spread), code scanning
-  // uses full replacement because its 3 fields (state, querySuite, languages)
-  // are tightly coupled — partial inheritance (e.g., inheriting languages
-  // from root while changing querySuite) would be confusing.
-  // codeScanning: false means opt out of all root code scanning settings
-  if (perRepo?.codeScanning === false) {
-    // Opt-out: don't include any code scanning settings
-  } else {
-    const mergedCodeScanning = perRepo?.codeScanning ?? root?.codeScanning;
-    if (mergedCodeScanning) {
-      // At this point mergedCodeScanning is CodeScanningSettings (not false),
-      // because root uses RawRootSettings where false is filtered by the
-      // outer check on perRepo?.codeScanning === false
-      if (typeof mergedCodeScanning === "object") {
-        result.codeScanning = mergedCodeScanning;
-      }
-    }
-  }
-
-  // Variables merging — deleteOrphaned is a peer key (like secrets' deleteOrphaned)
-  if (root?.variables || perRepo?.variables) {
-    const rootVars = root?.variables ?? {};
-    const repoVars = perRepo?.variables ?? {};
-
-    const rootDeleteOrphaned = (rootVars as Record<string, unknown>)
-      .deleteOrphaned;
-    const repoDeleteOrphaned = (repoVars as Record<string, unknown>)
-      .deleteOrphaned;
-    const effectiveDeleteOrphaned =
-      repoDeleteOrphaned !== undefined
-        ? repoDeleteOrphaned
-        : rootDeleteOrphaned;
-
-    const inherit = (repoVars as Record<string, unknown>).inherit;
-    if (inherit === false) {
-      const {
-        inherit: _,
-        deleteOrphaned: _d,
-        ...rest
-      } = repoVars as Record<string, unknown>;
-      result.variables = Object.fromEntries(
-        Object.entries(rest).filter(([, v]) => v !== false)
-      ) as Record<string, string>;
-    } else {
-      const combined = mergeVariablesCaseInsensitive(
-        rootVars as Record<string, unknown>,
-        repoVars as Record<string, unknown>
-      );
-      const { inherit: _, deleteOrphaned: _d, ...rest } = combined;
-      result.variables = Object.fromEntries(
-        Object.entries(rest).filter(([, v]) => v !== false)
-      ) as Record<string, string>;
-    }
-
-    if (effectiveDeleteOrphaned !== undefined) {
-      (result.variables as Record<string, unknown>).deleteOrphaned =
-        effectiveDeleteOrphaned;
-    }
-
-    // Only delete if no variable entries remain (deleteOrphaned alone is not actionable)
-    const { deleteOrphaned: _check, ...varEntries } =
-      result.variables as Record<string, unknown>;
-    if (Object.keys(varEntries).length === 0 && !effectiveDeleteOrphaned) {
-      delete result.variables;
-    }
-  }
-
+  for (const key of BLOCK_KEYS) finalizeBlock(key, merged, result);
   return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function mergeVars(
+  base: Record<string, string> | undefined,
+  overlay: Record<string, string> | undefined
+): Record<string, string> | undefined {
+  return base || overlay ? { ...base, ...overlay } : undefined;
 }
 
 /**
  * Applies a single file-layer onto an accumulated file map: inherit:false clears,
- * file:false removes entries, otherwise deep-merges content.
+ * file:false removes entries, otherwise deep-merges content and merges vars per key.
  */
 function applyFileLayer(
   accumulated: Record<string, RawFileConfig>,
@@ -422,6 +739,7 @@ function applyFileLayer(
         mergedContent = overlay.content ?? existing.content;
       } else {
         mergedContent = mergeContentPair(
+          fileName,
           existing.content,
           overlay.content,
           existing.mergeStrategy ?? "replace"
@@ -436,6 +754,7 @@ function applyFileLayer(
         ...existing,
         ...restFileConfig,
         content: mergedContent,
+        vars: mergeVars(existing.vars, overlay.vars),
       } as RawFileConfig;
     } else {
       accumulated[fileName] = structuredClone(fileConfig) as RawFileConfig;
@@ -445,11 +764,6 @@ function applyFileLayer(
   return accumulated;
 }
 
-/**
- * Merges group file layers onto root files, producing an effective root file map.
- * Each group layer is processed in order: inherit:false clears accumulated,
- * file:false removes a file, otherwise deep-merge content.
- */
 function mergeGroupFiles(
   rootFiles: Record<string, RawFileConfig>,
   groupNames: string[],
@@ -467,15 +781,12 @@ function mergeGroupFiles(
   return accumulated;
 }
 
-/**
- * Merges group PR options layers onto root PR options.
- */
 function mergeGroupPROptions(
   rootPR: PRMergeOptions | undefined,
   groupNames: string[],
   groupDefs: Record<string, RawGroupConfig>
-): PRMergeOptions | undefined {
-  let accumulated = rootPR;
+): MergedPROptions | undefined {
+  let accumulated: MergedPROptions | undefined = rootPR;
   for (const name of groupNames) {
     const group = groupDefs[name];
     if (group?.prOptions) {
@@ -488,13 +799,14 @@ function mergeGroupPROptions(
 /**
  * Merges a named-entry map (e.g. rulesets, labels) where overlay entries
  * extend or replace base entries. `inherit: false` in the overlay discards
- * the base; `false` values mark explicit opt-outs. The merge callback runs
+ * the whole base; inside one entry it discards only that entry's inherited
+ * fields. `false` values mark explicit opt-outs. The merge callback runs
  * when both base and overlay have an entry with the same name.
  */
 function mergeNamedEntries<T>(
   base: Record<string, T | false> | undefined,
   overlay: Record<string, T | false | boolean | undefined>,
-  merge: (existing: T | false | undefined, entry: T) => T
+  merge: (existing: T | false | undefined, entry: T, name: string) => T
 ): Record<string, T | false> {
   const inherit = shouldInherit(overlay);
   const result: Record<string, T | false> = inherit ? { ...(base ?? {}) } : {};
@@ -504,123 +816,17 @@ function mergeNamedEntries<T>(
     if (entry === false) {
       result[name] = false;
     } else if (typeof entry === "object" && entry !== null) {
-      const existing = result[name];
-      result[name] = merge(existing, entry as T);
+      const { inherit: entryInherit, ...own } = entry as T & {
+        inherit?: boolean;
+      };
+      const existing = entryInherit === false ? undefined : result[name];
+      result[name] = merge(existing, own as T, name);
     }
   }
 
   return result;
 }
 
-/**
- * Merges two raw settings layers (root/group into accumulated).
- * Unlike mergeSettings(), this operates on raw types and returns raw types,
- * preserving false values and inherit keys for downstream processing.
- * The final accumulated result feeds into the existing mergeSettings(accumulated, repoSettings).
- */
-function mergeRawSettings(
-  base: RawRootSettings | undefined,
-  overlay: RawRepoSettings | undefined
-): RawRootSettings | undefined {
-  if (!base && !overlay) return undefined;
-  if (!overlay) return structuredClone(base);
-
-  const result: RawRootSettings = base ? structuredClone(base) : {};
-
-  // Merge rulesets
-  if (overlay.rulesets) {
-    result.rulesets = mergeNamedEntries(
-      result.rulesets,
-      overlay.rulesets,
-      (existing, entry) =>
-        existing && typeof existing === "object"
-          ? mergeRuleset(existing as Ruleset, entry as Ruleset)
-          : structuredClone(entry)
-    );
-  }
-
-  // Merge repo settings: overlay replaces base (shallow merge, same as mergeSettings)
-  if (overlay.repo !== undefined) {
-    if (overlay.repo === false) {
-      result.repo = false;
-    } else {
-      result.repo = {
-        ...(result.repo === false ? {} : result.repo),
-        ...overlay.repo,
-      } as GitHubRepoSettings;
-    }
-  }
-
-  // Merge labels
-  if (overlay.labels) {
-    result.labels = mergeNamedEntries(
-      result.labels,
-      overlay.labels,
-      (existing, entry) => ({
-        ...(existing && typeof existing === "object" ? existing : {}),
-        ...(entry as Label),
-      })
-    );
-  }
-
-  // Merge code scanning: overlay fully replaces base (same semantics as mergeSettings)
-  if (overlay.codeScanning !== undefined) {
-    if (overlay.codeScanning === false) {
-      result.codeScanning = false;
-    } else {
-      result.codeScanning = structuredClone(overlay.codeScanning);
-    }
-  }
-
-  // Variables: simple string values with false opt-outs (mergeNamedEntries won't work for strings)
-  if (overlay.variables) {
-    const overlayVars = overlay.variables as Record<string, unknown>;
-    const inherit = overlayVars.inherit !== false;
-    const baseVars = inherit
-      ? { ...(result.variables ?? {}) }
-      : ({} as Record<string, unknown>);
-
-    // Build overlay entries (excluding meta keys)
-    const overlayEntries: Record<string, unknown> = {};
-    for (const [name, entry] of Object.entries(overlay.variables)) {
-      if (name === "inherit" || name === "deleteOrphaned") continue;
-      overlayEntries[name] = entry;
-    }
-
-    // Case-insensitive merge: overlay keys replace base keys with same name
-    const merged = mergeVariablesCaseInsensitive(baseVars, overlayEntries);
-
-    // Apply false opt-outs
-    const cleaned: Record<string, unknown> = {};
-    for (const [name, value] of Object.entries(merged)) {
-      if (name === "inherit" || name === "deleteOrphaned") continue;
-      if (value !== false) {
-        cleaned[name] = value;
-      }
-    }
-
-    const baseDelete = (baseVars as Record<string, unknown>).deleteOrphaned;
-    const effectiveDelete =
-      overlayVars.deleteOrphaned !== undefined
-        ? overlayVars.deleteOrphaned
-        : baseDelete;
-    if (effectiveDelete !== undefined) {
-      cleaned.deleteOrphaned = effectiveDelete;
-    }
-    result.variables = cleaned as typeof result.variables;
-  }
-
-  // deleteOrphaned: overlay wins
-  if (overlay.deleteOrphaned !== undefined) {
-    result.deleteOrphaned = overlay.deleteOrphaned;
-  }
-
-  return result;
-}
-
-/**
- * Merges group settings layers onto root settings.
- */
 function mergeGroupSettings(
   rootSettings: RawRootSettings | undefined,
   groupNames: string[],
@@ -646,7 +852,6 @@ function evaluateWhenClause(
   when: RawConditionalGroupWhen,
   effectiveGroups: ReadonlySet<string>
 ): boolean {
-  // Defensive: if no condition is specified, don't match
   if (!when.allOf && !when.anyOf && !when.noneOf) return false;
 
   const allOfSatisfied =
@@ -665,13 +870,13 @@ function evaluateWhenClause(
  */
 function mergeConditionalGroups(
   accumulatedFiles: Record<string, RawFileConfig>,
-  accumulatedPROptions: PRMergeOptions | undefined,
+  accumulatedPROptions: MergedPROptions | undefined,
   accumulatedSettings: RawRootSettings | undefined,
   effectiveGroups: ReadonlySet<string>,
   conditionalGroups: RawConditionalGroupConfig[]
 ): {
   files: Record<string, RawFileConfig>;
-  prOptions: PRMergeOptions | undefined;
+  prOptions: MergedPROptions | undefined;
   settings: RawRootSettings | undefined;
 } {
   let files = structuredClone(accumulatedFiles);
@@ -687,12 +892,10 @@ function mergeConditionalGroups(
       files = applyFileLayer(files, cg.files);
     }
 
-    // Merge prOptions
     if (cg.prOptions) {
       prOptions = mergePROptions(prOptions, cg.prOptions);
     }
 
-    // Merge settings
     if (cg.settings) {
       settings = mergeRawSettings(settings, cg.settings);
     }
@@ -719,6 +922,7 @@ function resolveFileEntry(
   const fileStrategy = fileConfig.mergeStrategy ?? "replace";
 
   let mergedContent = resolveFileContent(
+    fileName,
     fileConfig.content,
     repoOverride,
     fileStrategy
@@ -736,10 +940,7 @@ function resolveFileEntry(
     header: normalizeHeader(repoOverride?.header ?? fileConfig.header),
     schemaUrl: repoOverride?.schemaUrl ?? fileConfig.schemaUrl,
     template: repoOverride?.template ?? fileConfig.template,
-    vars:
-      fileConfig.vars || repoOverride?.vars
-        ? { ...fileConfig.vars, ...repoOverride?.vars }
-        : undefined,
+    vars: mergeVars(fileConfig.vars, repoOverride?.vars),
     deleteOrphaned:
       repoOverride?.deleteOrphaned ??
       fileConfig.deleteOrphaned ??
@@ -753,7 +954,7 @@ interface NormalizeRepoEntryContext {
   effectiveRootFiles: Record<string, RawFileConfig>;
   fileNames: string[];
   repoOnlyFileNames: string[];
-  effectivePROptions: PRMergeOptions | undefined;
+  effectivePROptions: MergedPROptions | undefined;
   effectiveSettings: RawRootSettings | undefined;
   globalDeleteOrphaned: boolean | undefined;
   env: Record<string, string | undefined>;
@@ -792,9 +993,8 @@ function normalizeRepoEntry(ctx: NormalizeRepoEntryContext): RepoConfig {
     if (entry) files.push(entry);
   }
 
-  const prOptions = mergePROptions(
-    ctx.effectivePROptions,
-    ctx.rawRepo.prOptions
+  const prOptions = finalizePROptions(
+    mergePROptions(ctx.effectivePROptions, ctx.rawRepo.prOptions)
   );
   const settings = mergeSettings(ctx.effectiveSettings, ctx.rawRepo.settings);
 
@@ -808,10 +1008,6 @@ function normalizeRepoEntry(ctx: NormalizeRepoEntryContext): RepoConfig {
   };
 }
 
-/**
- * Normalizes raw config into expanded, merged config.
- * Pipeline: expand git arrays -> merge content -> interpolate env vars
- */
 export function normalizeConfig(
   raw: RawConfig,
   env: Record<string, string | undefined>
@@ -821,12 +1017,10 @@ export function normalizeConfig(
   for (const rawRepo of raw.repos) {
     const gitUrls = Array.isArray(rawRepo.git) ? rawRepo.git : [rawRepo.git];
 
-    // Phase 0: Expand extends chains
     const expandedGroups = rawRepo.groups?.length
       ? expandRepoGroups(rawRepo.groups, raw.groups ?? {})
       : [];
 
-    // Phase 1: Resolve groups - build effective root files/prOptions/settings by merging group layers
     let effectiveRootFiles = expandedGroups.length
       ? mergeGroupFiles(raw.files ?? {}, expandedGroups, raw.groups ?? {})
       : (raw.files ?? {});
@@ -839,7 +1033,6 @@ export function normalizeConfig(
       ? mergeGroupSettings(raw.settings, expandedGroups, raw.groups ?? {})
       : raw.settings;
 
-    // Phase 2 + 3: Evaluate and merge conditional groups
     if (raw.conditionalGroups?.length) {
       const effectiveGroups = new Set(expandedGroups);
       const merged = mergeConditionalGroups(
@@ -856,7 +1049,6 @@ export function normalizeConfig(
 
     const fileNames = Object.keys(effectiveRootFiles);
 
-    // Collect repo-only file names (defined at repo level but not in root/groups)
     const repoOnlyFileNames: string[] = [];
     if (rawRepo.files) {
       for (const name of Object.keys(rawRepo.files)) {
@@ -884,10 +1076,7 @@ export function normalizeConfig(
     }
   }
 
-  // Normalize root settings by reusing mergeSettings with no per-repo overlay.
-  // This filters out inherit/false entries from rulesets/labels, normalizes
-  // label colors, and handles deleteOrphaned — the same logic that per-repo
-  // merging already applies.
+  // No per-repo overlay: mergeSettings strips inherit/false entries and normalizes label colors, as it does per repo.
   const normalizedRootSettings = mergeSettings(raw.settings, undefined);
 
   return {
@@ -897,6 +1086,5 @@ export function normalizeConfig(
     githubHosts: raw.githubHosts,
     deleteOrphaned: raw.deleteOrphaned,
     settings: normalizedRootSettings,
-    secrets: raw.secrets,
   };
 }

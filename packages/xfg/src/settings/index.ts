@@ -1,4 +1,3 @@
-// Base processor
 export {
   type BaseProcessorResult,
   type ISettingsProcessor,
@@ -8,7 +7,6 @@ export {
   isActiveAction,
 } from "./base-processor.js";
 
-// Rulesets
 export {
   type PropertyDiff,
   type RulesetPlanEntry,
@@ -17,7 +15,6 @@ export {
   GitHubRulesetStrategy,
 } from "./rulesets/index.js";
 
-// Repo settings
 export {
   RepoSettingsProcessor,
   type IRepoSettingsProcessor,
@@ -25,7 +22,6 @@ export {
   GitHubRepoSettingsStrategy,
 } from "./repo-settings/index.js";
 
-// Labels
 export {
   type LabelsPlanEntry,
   LabelsProcessor,
@@ -33,7 +29,6 @@ export {
   GitHubLabelsStrategy,
 } from "./labels/index.js";
 
-// Code scanning
 export {
   type CodeScanningPlanEntry,
   CodeScanningProcessor,
@@ -41,10 +36,44 @@ export {
   GitHubCodeScanningStrategy,
 } from "./code-scanning/index.js";
 
-// Variables
+export {
+  type ActionsPlanEntry,
+  ActionsProcessor,
+  type IActionsProcessor,
+  GitHubActionsStrategy,
+} from "./actions/index.js";
+
 export {
   type VariablesPlanEntry,
   VariablesProcessor,
   type IVariablesProcessor,
   GitHubVariablesStrategy,
 } from "./variables/index.js";
+
+export {
+  type CollaboratorsPlanEntry,
+  CollaboratorsProcessor,
+  type ICollaboratorsProcessor,
+  GitHubCollaboratorsStrategy,
+} from "./collaborators/index.js";
+
+export {
+  type EnvironmentsPlanEntry,
+  type EnvironmentsProcessorResult,
+  EnvironmentsProcessor,
+  type IEnvironmentsProcessor,
+  type IEnvironmentSecretsStrategy,
+  GitHubEnvironmentsStrategy,
+} from "./environments/index.js";
+
+// Secrets — not wired into `xfg sync`; driven by `xfg secrets sync` only.
+export {
+  SecretsProcessor,
+  type SecretsPlanEntry,
+  type ISecretsProcessor,
+  type SecretsProcessorOptions,
+  type SecretsProcessorResult,
+  GitHubSecretsStrategy,
+  SodiumEncryptor,
+  type ISecretEncryptor,
+} from "./secrets/index.js";

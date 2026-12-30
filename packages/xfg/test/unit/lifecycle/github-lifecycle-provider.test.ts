@@ -424,8 +424,6 @@ describe("GitHubLifecycleProvider", () => {
         // Custom executor: returns "master" on the first default_branch
         // query (before rename) and "main" on subsequent queries (after rename,
         // during the waitForDefaultBranch poll).
-        // Note: This mock executor follows the same ICommandExecutor interface
-        // used throughout the test suite. No shell commands are executed.
         let defaultBranchCallCount = 0;
         const calls: Array<{
           executable: string;
@@ -475,7 +473,6 @@ describe("GitHubLifecycleProvider", () => {
         );
         assert.ok(calls[2].args.includes("POST"));
         assert.ok(calls[2].args.includes("new_name=main"));
-        // Verify polling happened (call after rename should also query default_branch)
         assert.ok(
           calls[3].args.includes("--jq") &&
             calls[3].args.includes(".default_branch")
@@ -529,7 +526,6 @@ describe("GitHubLifecycleProvider", () => {
       });
 
       test("waitForDefaultBranch handles API errors during polling", async () => {
-        // Poll throws errors intermittently, then succeeds
         let defaultBranchCallCount = 0;
         const calls: Array<{
           executable: string;
@@ -571,7 +567,6 @@ describe("GitHubLifecycleProvider", () => {
           settings: { defaultBranch: "main" },
         });
 
-        // Should have recovered from the error and continued polling
         const pollCalls = calls.filter(
           (c) => c.args.includes("--jq") && c.args.includes(".default_branch")
         );
@@ -631,7 +626,6 @@ describe("GitHubLifecycleProvider", () => {
 
     test("forks repo to organization with --org flag", async () => {
       const { mock: executor, calls } = createMockExecutor({
-        // Use 'users/' pattern to match the owner type check API call
         responses: new Map([
           ["gh users/test-org", '{"type": "Organization"}'],
           ["gh repo fork", ""],
@@ -649,7 +643,6 @@ describe("GitHubLifecycleProvider", () => {
         target: mockRepoInfo,
       });
 
-      // Find the fork command (not the API check)
       const forkCall = calls.find(
         (c) => c.executable === "gh" && c.args.includes("fork")
       );
@@ -671,7 +664,6 @@ describe("GitHubLifecycleProvider", () => {
       };
 
       const { mock: executor, calls } = createMockExecutor({
-        // Use 'users/myusername' pattern to match the owner type check API call
         responses: new Map([
           ["gh users/myusername", '{"type": "User"}'],
           ["gh repo fork", ""],
@@ -689,7 +681,6 @@ describe("GitHubLifecycleProvider", () => {
         target: personalRepoInfo,
       });
 
-      // Find the fork command (not the API check)
       const forkCall = calls.find(
         (c) => c.executable === "gh" && c.args.includes("fork")
       );
@@ -745,7 +736,6 @@ describe("GitHubLifecycleProvider", () => {
         target: mockRepoInfo,
       });
 
-      // Should default to --org when we can't determine owner type
       const forkCall = calls.find(
         (c) => c.executable === "gh" && c.args.includes("fork")
       );
@@ -776,7 +766,6 @@ describe("GitHubLifecycleProvider", () => {
         },
       });
 
-      // Should call gh repo edit after fork
       const editCall = calls.find(
         (c) => c.executable === "gh" && c.args.includes("edit")
       );
@@ -811,7 +800,6 @@ describe("GitHubLifecycleProvider", () => {
         },
       });
 
-      // Should call gh repo edit after fork
       const editCall = calls.find(
         (c) => c.executable === "gh" && c.args.includes("edit")
       );
@@ -839,7 +827,6 @@ describe("GitHubLifecycleProvider", () => {
         target: mockRepoInfo,
       });
 
-      // Should NOT call gh repo edit
       const editCall = calls.find(
         (c) => c.executable === "gh" && c.args.includes("edit")
       );
@@ -995,7 +982,6 @@ describe("GitHubLifecycleProvider", () => {
         },
       });
 
-      // Should not call any branch rename API
       assert.ok(
         !calls.some((c) => c.args.some((a) => a.includes("branches/")))
       );
@@ -1048,7 +1034,6 @@ describe("GitHubLifecycleProvider", () => {
         target: mockRepoInfo,
       });
 
-      // Should have polled exists() 3 times (2 not-found + 1 success)
       assert.equal(apiCallCount, 3);
     });
 
@@ -1219,7 +1204,6 @@ describe("GitHubLifecycleProvider", () => {
         sourceDir: "/tmp/source-mirror",
       });
 
-      // Should still reach gh repo create despite remote remove failure
       const createCall = calls.find(
         (c) => c.executable === "gh" && c.args.includes("create")
       );
@@ -1247,7 +1231,6 @@ describe("GitHubLifecycleProvider", () => {
         sourceDir: "/tmp/source-mirror",
       });
 
-      // Should still reach gh repo create despite ref cleanup failure
       const createCall = calls.find(
         (c) => c.executable === "gh" && c.args.includes("create")
       );
@@ -1395,7 +1378,7 @@ describe("GitHubLifecycleProvider", () => {
       assert.equal(calls[0].options?.env?.GH_TOKEN, "ghs_test_token");
     });
 
-    test("exists() has no prefix when token not provided", async () => {
+    test("exists() sets no GH_TOKEN when token not provided", async () => {
       const { mock: executor, calls } = createMockExecutor({
         defaultResponse: '{"id": 123}',
       });
@@ -1404,7 +1387,7 @@ describe("GitHubLifecycleProvider", () => {
       await provider.exists({ repo: mockRepoInfo });
 
       assert.equal(calls.length, 1);
-      assert.ok(calls[0].executable === "gh" && calls[0].args.includes("api"));
+      assert.equal(calls[0].options?.env?.GH_TOKEN, undefined);
     });
 
     test("create() passes GH_TOKEN via env when token provided", async () => {
@@ -1425,10 +1408,9 @@ describe("GitHubLifecycleProvider", () => {
       assert.ok(
         calls[0].executable === "gh" && calls[0].args.includes("create")
       );
-      assert.equal(calls[0].options?.env?.GH_TOKEN, "ghs_test_token");
-      // Token should also be used for the deleteReadme API calls
-      assert.equal(calls[1].options?.env?.GH_TOKEN, "ghs_test_token");
-      assert.equal(calls[2].options?.env?.GH_TOKEN, "ghs_test_token");
+      for (const call of calls) {
+        assert.equal(call.options?.env?.GH_TOKEN, "ghs_test_token");
+      }
     });
 
     test("receiveMigration() passes GH_TOKEN via env when token provided", async () => {
@@ -1491,7 +1473,6 @@ describe("GitHubLifecycleProvider", () => {
         token: "ghs_test_token",
       });
 
-      // isOrganization API call should have token via env
       const apiCall = calls.find((c) =>
         c.args.some((a) => a.startsWith("users/"))
       );
@@ -1499,7 +1480,6 @@ describe("GitHubLifecycleProvider", () => {
       assert.ok(apiCall.executable === "gh" && apiCall.args.includes("api"));
       assert.equal(apiCall.options?.env?.GH_TOKEN, "ghs_test_token");
 
-      // fork command should have token via env
       const forkCall = calls.find(
         (c) => c.executable === "gh" && c.args.includes("fork")
       );
@@ -1535,7 +1515,6 @@ describe("GitHubLifecycleProvider", () => {
         target: mockRepoInfo,
       });
 
-      // Should still fork with --org flag (defaults to org when check fails)
       const forkCall = calls.find(
         (c) => c.executable === "gh" && c.args.includes("fork")
       );
@@ -1543,6 +1522,360 @@ describe("GitHubLifecycleProvider", () => {
       assert.ok(
         forkCall.args.includes("--org"),
         "Should use --org flag when isOrganization check fails"
+      );
+    });
+  });
+
+  describe("installation token on personal account", () => {
+    const personalRepoInfo: GitHubRepoInfo = {
+      type: "github",
+      gitUrl: "git@github.com:someuser/new-repo.git",
+      owner: "someuser",
+      repo: "new-repo",
+      host: "github.com",
+    };
+    const upstreamRepoInfo: GitHubRepoInfo = {
+      type: "github",
+      gitUrl: "git@github.com:opensource/cool-tool.git",
+      owner: "opensource",
+      repo: "cool-tool",
+      host: "github.com",
+    };
+
+    function setup() {
+      const { mock: executor, calls } = createMockExecutor({
+        responses: new Map([
+          ["gh users/someuser", '{"type": "User"}'],
+          ["gh users/test-org", '{"type": "Organization"}'],
+          ["gh contents/README.md --jq", "abc123def"],
+        ]),
+        defaultResponse: "",
+      });
+      const provider = new GitHubLifecycleProvider({
+        executor,
+        retries: 0,
+        cwd: "/test",
+      });
+      const repoCreateCalls = () =>
+        calls.filter(
+          (c) =>
+            c.executable === "gh" &&
+            c.args[0] === "repo" &&
+            (c.args[1] === "create" || c.args[1] === "fork")
+        );
+      return { provider, calls, repoCreateCalls };
+    }
+
+    test("create() calls gh repo create without an owner lookup", async () => {
+      const { provider, calls, repoCreateCalls } = setup();
+
+      await provider.create({ repo: personalRepoInfo, token: "ghs_app_token" });
+
+      assert.equal(repoCreateCalls().length, 1);
+      assert.ok(repoCreateCalls()[0].args.includes("someuser/new-repo"));
+      assert.ok(!calls.some((c) => c.args.some((a) => a.startsWith("users/"))));
+    });
+
+    test("fork() forks without --org", async () => {
+      const { provider, repoCreateCalls } = setup();
+
+      await provider.fork!({
+        upstream: upstreamRepoInfo,
+        target: personalRepoInfo,
+        token: "ghs_app_token",
+      });
+
+      const forkCalls = repoCreateCalls();
+      assert.equal(forkCalls.length, 1);
+      assert.ok(!forkCalls[0].args.includes("--org"));
+    });
+
+    test("receiveMigration() creates the repo and pushes the mirror", async () => {
+      const { provider, calls, repoCreateCalls } = setup();
+
+      await provider.receiveMigration({
+        repo: personalRepoInfo,
+        sourceDir: "/tmp/source",
+        token: "ghs_app_token",
+      });
+
+      assert.equal(repoCreateCalls().length, 1);
+      assert.ok(
+        calls.some(
+          (c) => c.args.includes("push") && c.args.includes("--mirror")
+        )
+      );
+    });
+
+    test("fork() with a PAT on a personal account still forks without --org", async () => {
+      const { provider, calls } = setup();
+
+      await provider.fork!({
+        upstream: upstreamRepoInfo,
+        target: personalRepoInfo,
+        token: "github_pat_abc",
+      });
+
+      const forkCall = calls.find((c) => c.args[1] === "fork");
+      assert.ok(forkCall);
+      assert.ok(!forkCall.args.includes("--org"));
+    });
+
+    test("create() proceeds with installation token on an organization", async () => {
+      const { provider, repoCreateCalls } = setup();
+
+      await provider.create({ repo: mockRepoInfo, token: "ghs_app_token" });
+
+      assert.equal(repoCreateCalls().length, 1);
+    });
+  });
+
+  describe("App token refused by GitHub", () => {
+    const personalRepoInfo: GitHubRepoInfo = {
+      type: "github",
+      gitUrl: "git@github.com:someuser/new-repo.git",
+      owner: "someuser",
+      repo: "new-repo",
+      host: "github.com",
+    };
+    const upstreamRepoInfo: GitHubRepoInfo = {
+      type: "github",
+      gitUrl: "git@github.com:opensource/cool-tool.git",
+      owner: "opensource",
+      repo: "cool-tool",
+      host: "github.com",
+    };
+    const MASKED_403 =
+      "Command failed: gh repo create someuser/new-repo --private --add-readme\nHTTP 403: Rate Limit Exceeded (https://api.github.com/user/repos)";
+    const CREATE_PERMISSIONS = /needs Repository creation: Read and write\. /;
+    const FORK_PERMISSIONS =
+      /Repository creation: Read and write.*Administration: Read and write.*Contents: Read/s;
+
+    function setup(createError: Error, retries = 3) {
+      const { mock: executor, calls } = createMockExecutor({
+        responses: new Map<string, string | Error>([
+          ["gh users/someuser", '{"type": "User"}'],
+          ["gh repo create", createError],
+          ["gh repo fork", createError],
+        ]),
+        defaultResponse: "",
+      });
+      const provider = new GitHubLifecycleProvider({
+        executor,
+        retries,
+        cwd: "/test",
+      });
+      const repoCreateCalls = () =>
+        calls.filter(
+          (c) =>
+            c.args[0] === "repo" &&
+            (c.args[1] === "create" || c.args[1] === "fork")
+        );
+      return { provider, repoCreateCalls };
+    }
+
+    test(
+      "create() fails fast with the needed permissions on a masked 403",
+      { timeout: 10_000 },
+      async () => {
+        const { provider, repoCreateCalls } = setup(new Error(MASKED_403));
+
+        await assert.rejects(
+          () =>
+            provider.create({ repo: personalRepoInfo, token: "ghs_app_token" }),
+          (error: Error) => {
+            assert.equal(error.name, "LifecycleError");
+            assert.match(error.message, /someuser\/new-repo/);
+            assert.match(error.message, CREATE_PERMISSIONS);
+            return true;
+          }
+        );
+        assert.equal(repoCreateCalls().length, 1);
+      }
+    );
+
+    test(
+      "receiveMigration() fails fast with the needed permissions on a 403",
+      { timeout: 10_000 },
+      async () => {
+        const { provider, repoCreateCalls } = setup(
+          new Error(
+            "GraphQL: Resource not accessible by integration (createRepository)"
+          )
+        );
+
+        await assert.rejects(
+          () =>
+            provider.receiveMigration({
+              repo: personalRepoInfo,
+              sourceDir: "/tmp/source",
+              token: "ghs_app_token",
+            }),
+          CREATE_PERMISSIONS
+        );
+        assert.equal(repoCreateCalls().length, 1);
+      }
+    );
+
+    test(
+      "fork() fails fast with the needed permissions on a 403",
+      { timeout: 10_000 },
+      async () => {
+        const { provider, repoCreateCalls } = setup(
+          new Error("HTTP 403: Resource not accessible by integration")
+        );
+
+        await assert.rejects(
+          () =>
+            provider.fork!({
+              upstream: upstreamRepoInfo,
+              target: personalRepoInfo,
+              token: "ghs_app_token",
+            }),
+          FORK_PERMISSIONS
+        );
+        assert.equal(repoCreateCalls().length, 1);
+      }
+    );
+
+    test("create() keeps a real rate limit error as-is", async () => {
+      const realRateLimit =
+        "HTTP 403: API rate limit exceeded for installation ID 123";
+      const { provider } = setup(new Error(realRateLimit), 0);
+
+      await assert.rejects(
+        () =>
+          provider.create({ repo: personalRepoInfo, token: "ghs_app_token" }),
+        (error: Error) => {
+          assert.match(error.message, /API rate limit exceeded/);
+          assert.doesNotMatch(error.message, /Repository creation/);
+          return true;
+        }
+      );
+    });
+
+    test("create() retries a 502 for a repo named with 403", async () => {
+      const { provider, repoCreateCalls } = setup(
+        new Error(
+          "Command failed: gh repo create someuser/x-403 --private\nHTTP 502: Bad Gateway"
+        ),
+        1
+      );
+
+      await assert.rejects(
+        () =>
+          provider.create({
+            repo: { ...personalRepoInfo, repo: "x-403" },
+            token: "ghs_app_token",
+          }),
+        (error: Error) => {
+          assert.match(error.message, /502/);
+          assert.doesNotMatch(error.message, /Repository creation/);
+          return true;
+        }
+      );
+      assert.equal(repoCreateCalls().length, 2);
+    });
+
+    test("create() reports permissions for an App 403 on a repo named with 403", async () => {
+      const { provider, repoCreateCalls } = setup(
+        new Error(
+          "Command failed: gh repo create someuser/x-403 --private\nHTTP 403: Rate Limit Exceeded"
+        )
+      );
+
+      await assert.rejects(
+        () =>
+          provider.create({
+            repo: { ...personalRepoInfo, repo: "x-403" },
+            token: "ghs_app_token",
+          }),
+        CREATE_PERMISSIONS
+      );
+      assert.equal(repoCreateCalls().length, 1);
+    });
+
+    for (const [label, message] of [
+      ["REST rate limit", "HTTP 403: API rate limit exceeded for installation"],
+      [
+        "GraphQL rate limit",
+        "HTTP 403: API rate limit already exceeded for installation ID 123",
+      ],
+      [
+        "secondary rate limit",
+        "HTTP 403: You have exceeded a secondary rate limit",
+      ],
+      ["429", "HTTP 429: Too Many Requests"],
+    ] as const) {
+      test(`create() retries an App ${label}`, async () => {
+        const error = Object.assign(new Error(message), { retryAfter: 0 });
+        const { provider, repoCreateCalls } = setup(error, 1);
+
+        await assert.rejects(
+          () =>
+            provider.create({ repo: personalRepoInfo, token: "ghs_app_token" }),
+          (thrown: Error) => {
+            assert.doesNotMatch(thrown.message, /Repository creation/);
+            return true;
+          }
+        );
+        assert.equal(repoCreateCalls().length, 2);
+      });
+    }
+
+    test("create() with a PAT retries a masked 403", async () => {
+      const error = Object.assign(new Error(MASKED_403), { retryAfter: 0 });
+      const { provider, repoCreateCalls } = setup(error, 1);
+
+      await assert.rejects(
+        () =>
+          provider.create({ repo: personalRepoInfo, token: "github_pat_abc" }),
+        /Rate Limit Exceeded/
+      );
+      assert.equal(repoCreateCalls().length, 2);
+    });
+
+    test("fork() names the upstream installation in the needed permissions", async () => {
+      const { provider } = setup(
+        new Error("HTTP 403: Resource not accessible by integration")
+      );
+
+      await assert.rejects(
+        () =>
+          provider.fork!({
+            upstream: upstreamRepoInfo,
+            target: personalRepoInfo,
+            token: "ghs_app_token",
+          }),
+        /on the upstream account with access to the upstream repository/
+      );
+    });
+
+    test("create() still retries transient errors", async () => {
+      const { provider, repoCreateCalls } = setup(
+        new Error("HTTP 502: Bad Gateway"),
+        1
+      );
+
+      await assert.rejects(
+        () =>
+          provider.create({ repo: personalRepoInfo, token: "ghs_app_token" }),
+        /502/
+      );
+      assert.equal(repoCreateCalls().length, 2);
+    });
+
+    test("create() with a PAT keeps the original 403 error", async () => {
+      const { provider } = setup(new Error(MASKED_403), 0);
+
+      await assert.rejects(
+        () =>
+          provider.create({ repo: personalRepoInfo, token: "github_pat_abc" }),
+        (error: Error) => {
+          assert.match(error.message, /Rate Limit Exceeded/);
+          assert.doesNotMatch(error.message, /Repository creation/);
+          return true;
+        }
       );
     });
   });

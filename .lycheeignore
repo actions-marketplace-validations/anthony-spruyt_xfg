@@ -27,8 +27,17 @@ https://127\.0\.0\.1.*
 # Schema store times out intermittently in CI
 https://json\.schemastore\.org/.*
 
+# Trivy docs site fails the TLS handshake (unrecognized name) intermittently
+https://trivy\.dev/.*
+
 # NPM package page (returns 403 to bots)
 https://www.npmjs.com/package/@aspruyt/xfg
+
+# npm downloads badge (times out whenever npm's download stats API is down)
+https://img\.shields\.io/npm/dw/@aspruyt/xfg\.svg
+
+# Socket.dev package page (returns 403 to bots)
+https://socket.dev/npm/package/@aspruyt/xfg
 
 # GitLab test repos (403 for unauthenticated requests)
 https://gitlab.com/anthony-spruyt1/xfg-test.git

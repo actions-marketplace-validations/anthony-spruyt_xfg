@@ -1,7 +1,40 @@
-import type { ArrayMergeStrategy } from "./merge.js";
+import type { ArrayMergeStrategy } from "./array-directive.js";
 
 export type MergeMode = "manual" | "auto" | "force" | "direct";
 export type MergeStrategy = "merge" | "squash" | "rebase";
+
+export type AiProvider = "anthropic" | "openai";
+
+export interface AiProviderConfig {
+  provider?: AiProvider;
+  model?: string;
+  baseUrl?: string;
+  /** Name of the env var that holds the base URL; exclusive with `baseUrl` */
+  baseUrlEnv?: string;
+  apiKeyEnv?: string;
+  /** Extra request headers: header name to the env var that holds its value */
+  headersEnv?: Record<string, string>;
+  prompt?: string;
+  maxDiffChars?: number;
+}
+
+export interface AiConfig extends AiProviderConfig {
+  /** Tried when the primary provider fails; one level only */
+  fallback?: AiProviderConfig;
+}
+
+/** ai of a group or repo layer; `inherit: false` drops the inherited ai fields. */
+export interface RawAiConfig extends AiConfig {
+  inherit?: boolean;
+}
+
+export type ResolvedAiProviderConfig = AiProviderConfig & {
+  provider: AiProvider;
+};
+
+export type ResolvedAiConfig = ResolvedAiProviderConfig & {
+  fallback?: ResolvedAiProviderConfig;
+};
 
 export interface PRMergeOptions {
   merge?: MergeMode;
@@ -10,7 +43,18 @@ export interface PRMergeOptions {
   bypassReason?: string;
   labels?: string[];
   branch?: string;
+  ai?: boolean | AiConfig;
 }
+
+/** prOptions of a group or repo layer; `inherit: false` drops everything inherited. */
+export interface RawPRMergeOptions extends Omit<PRMergeOptions, "ai"> {
+  inherit?: boolean;
+  ai?: boolean | RawAiConfig;
+}
+
+export type RepoPROptions = Omit<PRMergeOptions, "ai"> & {
+  ai?: ResolvedAiConfig;
+};
 
 export type RulesetTarget = "branch" | "tag";
 
@@ -18,7 +62,7 @@ export type RulesetEnforcement = "active" | "disabled" | "evaluate";
 
 export type BypassActorType = "Team" | "User" | "Integration";
 
-export type BypassMode = "always" | "pull_request";
+export type BypassMode = "always" | "pull_request" | "exempt";
 
 type PatternOperator = "starts_with" | "ends_with" | "contains" | "regex";
 
@@ -44,13 +88,11 @@ export interface RulesetConditions {
   refName?: RefNameCondition;
 }
 
-/** Status check in required_status_checks rule */
 export interface StatusCheckConfig {
   context: string;
   integrationId?: number;
 }
 
-/** Reviewer configuration for pull_request rule (beta) */
 export interface RequiredReviewer {
   filePatterns: string[];
   minimumApprovals: number;
@@ -60,14 +102,12 @@ export interface RequiredReviewer {
   };
 }
 
-/** Code scanning tool configuration */
 export interface CodeScanningTool {
   tool: string;
   alertsThreshold: AlertsThreshold;
   securityAlertsThreshold: SecurityAlertsThreshold;
 }
 
-/** Workflow configuration */
 interface WorkflowConfig {
   path: string;
   repositoryId: number;
@@ -135,7 +175,6 @@ interface MaxFileSizeParameters {
   maxFileSize?: number;
 }
 
-// Rule type definitions
 export interface PullRequestRule {
   type: "pull_request";
   parameters?: PullRequestRuleParameters;
@@ -264,15 +303,10 @@ export type RulesetRule =
  * @see https://docs.github.com/en/rest/repos/rules
  */
 export interface Ruleset {
-  /** Target type: branch or tag */
   target?: RulesetTarget;
-  /** Enforcement level */
   enforcement?: RulesetEnforcement;
-  /** Actors who can bypass this ruleset */
   bypassActors?: BypassActor[];
-  /** Conditions for when this ruleset applies */
   conditions?: RulesetConditions;
-  /** Rules to enforce */
   rules?: RulesetRule[];
 }
 
@@ -296,19 +330,14 @@ export const RULESET_COMPARABLE_FIELDS = new Set(
   Object.values(RULESET_FIELD_MAP)
 );
 
-/** Squash merge commit title format */
 export type SquashMergeCommitTitle = "PR_TITLE" | "COMMIT_OR_PR_TITLE";
 
-/** Squash merge commit message format */
 export type SquashMergeCommitMessage = "PR_BODY" | "COMMIT_MESSAGES" | "BLANK";
 
-/** Merge commit title format */
 export type MergeCommitTitle = "PR_TITLE" | "MERGE_MESSAGE";
 
-/** Merge commit message format */
 export type MergeCommitMessage = "PR_BODY" | "PR_TITLE" | "BLANK";
 
-/** Repository visibility */
 export type RepoVisibility = "public" | "private" | "internal";
 
 /**
@@ -317,7 +346,6 @@ export type RepoVisibility = "public" | "private" | "internal";
  * @see https://docs.github.com/en/rest/repos/repos#update-a-repository
  */
 export interface GitHubRepoSettings {
-  // Features
   description?: string;
   hasIssues?: boolean;
   hasProjects?: boolean;
@@ -330,7 +358,6 @@ export interface GitHubRepoSettings {
   webCommitSignoffRequired?: boolean;
   defaultBranch?: string;
 
-  // Merge options
   allowSquashMerge?: boolean;
   allowMergeCommit?: boolean;
   allowRebaseMerge?: boolean;
@@ -342,7 +369,6 @@ export interface GitHubRepoSettings {
   mergeCommitTitle?: MergeCommitTitle;
   mergeCommitMessage?: MergeCommitMessage;
 
-  // Security
   vulnerabilityAlerts?: boolean;
   automatedSecurityFixes?: boolean;
   secretScanning?: boolean;
@@ -382,28 +408,123 @@ export interface CodeScanningSettings {
   languages?: CodeScanningLanguage[];
 }
 
+/** One layer of code scanning settings; another layer may supply `state`. */
+export type RawCodeScanningSettings = Partial<CodeScanningSettings>;
+
+export type ActionsAllowedActions = "all" | "local_only" | "selected";
+export type ActionsDefaultWorkflowPermissions = "read" | "write";
+export type ActionsForkPrApprovalPolicy =
+  | "first_time_contributors_new_to_github"
+  | "first_time_contributors"
+  | "all_external_contributors";
+
+/**
+ * GitHub Actions repository settings.
+ * @see https://docs.github.com/en/rest/actions/permissions
+ */
+export interface ActionsSettings {
+  enabled?: boolean;
+  allowedActions?: ActionsAllowedActions;
+  shaPinningRequired?: boolean;
+  /** Only applies when allowedActions is `selected` */
+  githubOwnedAllowed?: boolean;
+  /** Only applies when allowedActions is `selected` */
+  verifiedAllowed?: boolean;
+  /** Only applies when allowedActions is `selected`; `!` prefix blocks a pattern */
+  patternsAllowed?: string[];
+  defaultWorkflowPermissions?: ActionsDefaultWorkflowPermissions;
+  /** Covers creating pull requests as well as approving them */
+  canApprovePullRequestReviews?: boolean;
+  forkPrApprovalPolicy?: ActionsForkPrApprovalPolicy;
+  artifactAndLogRetentionDays?: number;
+  cacheRetentionDays?: number;
+  cacheSizeGb?: number;
+}
+
+/** Fields of the selected-actions endpoint; GitHub only accepts them when allowedActions is `selected`. */
+export const ACTIONS_SELECTED_FIELDS = [
+  "githubOwnedAllowed",
+  "verifiedAllowed",
+  "patternsAllowed",
+] as const satisfies ReadonlyArray<keyof ActionsSettings>;
+
 export interface SecretConfig {
   env: string;
 }
 
-export interface RepoSettings {
-  /** GitHub rulesets keyed by name */
-  rulesets?: Record<string, Ruleset>;
-  /** GitHub repository settings */
-  repo?: GitHubRepoSettings;
-  /** GitHub labels keyed by name */
-  labels?: Record<string, Label>;
-  /** GitHub code scanning default setup */
-  codeScanning?: CodeScanningSettings;
-  /** GitHub Actions variables keyed by name */
-  variables?: Record<string, string> & { deleteOrphaned?: boolean };
+/** Raw secrets map: entries keyed by name, plus the `deleteOrphaned` peer key. */
+export type SecretsConfig = Record<string, SecretConfig | boolean> & {
+  deleteOrphaned?: boolean;
+};
+
+export type DeploymentBranchPatternType = "branch" | "tag";
+
+export interface DeploymentBranchPattern {
+  type: DeploymentBranchPatternType;
+  /** fnmatch-style name pattern, e.g. `main` or `v*.*.*` */
+  name: string;
+}
+
+/** Exactly one of `protectedBranches: true` or a non-empty `custom` list. */
+export interface DeploymentBranchPolicy {
+  protectedBranches?: boolean;
+  custom?: DeploymentBranchPattern[];
+  /** Delete patterns on GitHub that are not in `custom` */
   deleteOrphaned?: boolean;
 }
 
-// Content can be object (JSON/YAML), string (text), or string[] (text lines)
+export interface EnvironmentConfig {
+  /** Omitted: any branch can deploy */
+  deploymentBranchPolicy?: DeploymentBranchPolicy;
+  /** Environment secrets keyed by name; only `xfg secrets sync` writes them */
+  secrets?: Record<string, SecretConfig> & { deleteOrphaned?: boolean };
+}
+
+/** One layer of a deployment branch policy; the layers are merged field by field. */
+export interface RawDeploymentBranchPolicy extends DeploymentBranchPolicy {
+  /** `false` drops the inherited policy, then this layer's fields apply */
+  inherit?: boolean;
+}
+
+export interface RawEnvironmentConfig {
+  /** `false` drops this environment's inherited fields; not valid at root */
+  inherit?: boolean;
+  /** `false` clears an inherited policy so any branch can deploy */
+  deploymentBranchPolicy?: RawDeploymentBranchPolicy | false;
+  secrets?: Record<string, SecretConfig | false> & { deleteOrphaned?: boolean };
+}
+
+/** Environments keyed by name, plus the `deleteOrphaned` peer key. */
+export type EnvironmentsConfig = Record<string, EnvironmentConfig> & {
+  deleteOrphaned?: boolean;
+};
+
+export interface CollaboratorsConfig {
+  /** GitHub usernames granted write access (personal repos only) */
+  users?: string[];
+  /** Remove users xfg added (tracked in .xfg.json) once they leave the config */
+  deleteOrphaned?: boolean;
+}
+
+export interface RawCollaboratorsConfig extends CollaboratorsConfig {
+  inherit?: boolean;
+}
+
+export interface RepoSettings {
+  rulesets?: Record<string, Ruleset>;
+  repo?: GitHubRepoSettings;
+  labels?: Record<string, Label>;
+  codeScanning?: CodeScanningSettings;
+  actions?: ActionsSettings;
+  variables?: Record<string, string> & { deleteOrphaned?: boolean };
+  secrets?: Record<string, SecretConfig> & { deleteOrphaned?: boolean };
+  collaborators?: CollaboratorsConfig;
+  environments?: EnvironmentsConfig;
+  deleteOrphaned?: boolean;
+}
+
 export type ContentValue = Record<string, unknown> | string | string[];
 
-// Per-file configuration at root level
 export interface RawFileConfig {
   content?: ContentValue;
   mergeStrategy?: ArrayMergeStrategy;
@@ -416,7 +537,6 @@ export interface RawFileConfig {
   deleteOrphaned?: boolean;
 }
 
-// Per-repo file override
 export interface RawRepoFileOverride {
   content?: ContentValue;
   override?: boolean;
@@ -429,21 +549,15 @@ export interface RawRepoFileOverride {
   deleteOrphaned?: boolean;
 }
 
-// Group configuration (shared config layer between root and per-repo)
-// Groups need the same file override capabilities as repos: file: false to remove,
-// inherit: false to discard accumulated files. So files uses the repo-style type.
-// Groups need inherit: false support on settings sub-sections (rulesets, labels),
-// so settings uses RawRepoSettings (which has inherit on rulesets/labels).
 export interface RawGroupConfig {
   extends?: string | string[];
   files?: Record<string, RawFileConfig | RawRepoFileOverride | false> & {
     inherit?: boolean;
   };
-  prOptions?: PRMergeOptions;
+  prOptions?: RawPRMergeOptions;
   settings?: RawRepoSettings;
 }
 
-/** Condition for conditional group activation */
 export interface RawConditionalGroupWhen {
   /** All listed groups must be present in the repo's effective group set */
   allOf?: string[];
@@ -453,17 +567,13 @@ export interface RawConditionalGroupWhen {
   noneOf?: string[];
 }
 
-/** Conditional group: activates based on which groups a repo has */
 export interface RawConditionalGroupConfig {
-  /** Condition that determines when this group activates */
   when: RawConditionalGroupWhen;
   /** File definitions or overrides (same capabilities as regular groups) */
   files?: Record<string, RawFileConfig | RawRepoFileOverride | false> & {
     inherit?: boolean;
   };
-  /** PR merge options */
-  prOptions?: PRMergeOptions;
-  /** Repository settings (rulesets, labels, repo settings) */
+  prOptions?: RawPRMergeOptions;
   settings?: RawRepoSettings;
 }
 
@@ -472,32 +582,48 @@ export interface RawRootSettings {
   rulesets?: Record<string, Ruleset | false>;
   repo?: GitHubRepoSettings | false;
   labels?: Record<string, Label | false>;
-  codeScanning?: CodeScanningSettings | false;
+  codeScanning?: RawCodeScanningSettings | false;
+  actions?: ActionsSettings | false;
   variables?: Record<string, string | false> & { deleteOrphaned?: boolean };
+  secrets?: SecretsConfig;
+  collaborators?: CollaboratorsConfig;
+  environments?: Record<string, RawEnvironmentConfig | false> & {
+    deleteOrphaned?: boolean;
+  };
   deleteOrphaned?: boolean;
 }
 
 // Per-repo settings (before normalization) - inherit controls whether root settings are inherited
 export interface RawRepoSettings {
-  rulesets?: Record<string, Ruleset | false> & { inherit?: boolean };
-  repo?: GitHubRepoSettings | false;
-  labels?: Record<string, Label | false> & { inherit?: boolean };
-  codeScanning?: CodeScanningSettings | false;
+  rulesets?: Record<string, (Ruleset & { inherit?: boolean }) | false> & {
+    inherit?: boolean;
+  };
+  repo?: (GitHubRepoSettings & { inherit?: boolean }) | false;
+  labels?: Record<string, (Label & { inherit?: boolean }) | false> & {
+    inherit?: boolean;
+  };
+  codeScanning?: (RawCodeScanningSettings & { inherit?: boolean }) | false;
+  actions?: (ActionsSettings & { inherit?: boolean }) | false;
   variables?: Record<string, string | false> & {
+    inherit?: boolean;
+    deleteOrphaned?: boolean;
+  };
+  secrets?: SecretsConfig & { inherit?: boolean };
+  collaborators?: RawCollaboratorsConfig;
+  environments?: Record<string, RawEnvironmentConfig | false> & {
     inherit?: boolean;
     deleteOrphaned?: boolean;
   };
   deleteOrphaned?: boolean;
 }
 
-// Repo configuration
 // files can map to false to exclude, or an object to override
 // inherit: false skips all root files
 export interface RawRepoConfig {
   git: string | string[];
   files?: Record<string, RawRepoFileOverride | false> & { inherit?: boolean };
   groups?: string[];
-  prOptions?: PRMergeOptions;
+  prOptions?: RawPRMergeOptions;
   settings?: RawRepoSettings;
   /** Fork upstream repo if target doesn't exist */
   upstream?: string;
@@ -505,7 +631,6 @@ export interface RawRepoConfig {
   source?: string;
 }
 
-// Root config structure
 export interface RawConfig {
   id: string;
   files?: Record<string, RawFileConfig>;
@@ -517,12 +642,8 @@ export interface RawConfig {
   githubHosts?: string[];
   deleteOrphaned?: boolean;
   settings?: RawRootSettings;
-  secrets?: Record<string, SecretConfig | boolean> & {
-    deleteOrphaned?: boolean;
-  };
 }
 
-// File content for a single file in a repo
 export interface FileContent {
   fileName: string;
   content: ContentValue | null;
@@ -535,11 +656,10 @@ export interface FileContent {
   deleteOrphaned?: boolean;
 }
 
-// Normalized repo config with all files to sync
 export interface RepoConfig {
   git: string;
   files: FileContent[];
-  prOptions?: PRMergeOptions;
+  prOptions?: RepoPROptions;
   settings?: RepoSettings;
   /** Fork upstream repo if target doesn't exist */
   upstream?: string;
@@ -547,7 +667,6 @@ export interface RepoConfig {
   source?: string;
 }
 
-// Normalized config
 export interface Config {
   id: string;
   repos: RepoConfig[];
@@ -555,7 +674,4 @@ export interface Config {
   githubHosts?: string[];
   deleteOrphaned?: boolean;
   settings?: RepoSettings;
-  secrets?: Record<string, SecretConfig | boolean> & {
-    deleteOrphaned?: boolean;
-  };
 }

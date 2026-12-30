@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC1091 # lint-config.sh path resolved at runtime
 set -euo pipefail
 
 # This file is automatically updated - do not modify directly
@@ -12,31 +11,29 @@ set -euo pipefail
 # Local mode honors APPLY_FIXES (default: all); set APPLY_FIXES=none to lint
 # without modifying any files.
 
+# Pinned in repo-operator (src/groups.yaml, or src/repos.yaml for a per-repo flavor), where Renovate bumps it
+# shellcheck disable=SC2154
+MEGALINTER_IMAGE="ghcr.io/anthony-spruyt/megalinter-typescript:1.0.11@sha256:1063b260e4acabc75de6c61feafda0b288a6b76d128415a143e7d24a16bc20b3"
+# "all" skips MegaLinter's flavor check, which rejects custom images
+MEGALINTER_FLAVOR="all"
+
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Source config file (required)
-# shellcheck source=lint-config.sh
-source "$REPO_ROOT/lint-config.sh"
+# Only when set: an empty value would override the lists in .mega-linter.yml
+linter_args=()
+[[ -z "${ENABLE_LINTERS:-}" ]] || linter_args+=(-e ENABLE_LINTERS="$ENABLE_LINTERS")
+[[ -z "${DISABLE_LINTERS:-}" ]] || linter_args+=(-e DISABLE_LINTERS="$DISABLE_LINTERS")
+[[ -z "${ENABLE_DISABLE_LINTERS_PRIORITY:-}" ]] || linter_args+=(-e ENABLE_DISABLE_LINTERS_PRIORITY="$ENABLE_DISABLE_LINTERS_PRIORITY")
 
 if [[ "${1:-}" == "--ci" ]]; then
-  # CI mode
-  # Skip bot-authored commits if configured (check commit author, not workflow actor)
-  if [[ "$SKIP_BOT_COMMITS" == "true" ]]; then
-    commit_author="$(git log -1 --format='%an' HEAD 2>/dev/null || true)"
-    if [[ "$commit_author" == "renovate[bot]" || "$commit_author" == "dependabot[bot]" ]]; then
-      echo "::notice::Skipping lint for bot commit (author: $commit_author)"
-      exit 0
-    fi
-  fi
-
-  # Build docker run arguments
   docker_args=(
+    -u "$(id -u):$(id -g)"
+    -e HOME=/tmp
     -e MEGALINTER_FLAVOR="$MEGALINTER_FLAVOR"
     -e SARIF_REPORTER=true
     -e LOG_LEVEL=ERROR
     -e PRINT_ALPACA=false
     -e SHOW_SKIPPED_LINTERS=false
-    -e GITHUB_TOKEN="${GITHUB_TOKEN:-}"
     -e VALIDATE_ALL_CODEBASE="${VALIDATE_ALL_CODEBASE:-}"
     -e DEFAULT_WORKSPACE=/tmp/lint
     -e GITHUB_REPOSITORY="${GITHUB_REPOSITORY:-}"
@@ -46,8 +43,13 @@ if [[ "${1:-}" == "--ci" ]]; then
     -v "$REPO_ROOT:/tmp/lint:rw"
     --rm
   )
+  docker_args+=("${linter_args[@]}")
 
-  # Mount GITHUB_STEP_SUMMARY if available (for job summaries)
+  # By name, so the value stays out of argv
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+    docker_args+=(-e GITHUB_TOKEN)
+  fi
+
   if [[ -n "${GITHUB_STEP_SUMMARY:-}" && -f "${GITHUB_STEP_SUMMARY}" ]]; then
     docker_args+=(-e GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY}")
     docker_args+=(-v "${GITHUB_STEP_SUMMARY}:${GITHUB_STEP_SUMMARY}:rw")
@@ -55,18 +57,19 @@ if [[ "${1:-}" == "--ci" ]]; then
 
   docker run "${docker_args[@]}" "$MEGALINTER_IMAGE"
 else
-  # Local mode - with fixes and user permissions.
   # .output may be root-owned from an earlier rootful-podman run, so fall
   # back to sudo if a plain rm is rejected.
   rm -rf "$REPO_ROOT/.output" 2>/dev/null || sudo -n rm -rf "$REPO_ROOT/.output"
   mkdir "$REPO_ROOT/.output"
 
   LINT_EXIT_CODE=0
+  apply_fixes="${APPLY_FIXES:-all}"
+  fixes_applied=0
+  if [[ "$apply_fixes" == all || "$apply_fixes" == *_* ]]; then
+    fixes_applied=1
+  fi
 
-  # Inside a WSL2 devcontainer (nested userns), rootless podman's newuidmap
-  # fails because the outer namespace did not delegate subuid ranges. Use
-  # `sudo podman` with --network=host so no slirp4netns / subuid setup is
-  # required. The container still runs linters as the invoking user via -u.
+  # Devcontainer podman is rootful; linters still run as the invoking user via -u.
   if [[ "$(id -u)" != "0" ]] && command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
     runner=(sudo -n podman)
     network_arg=(--network=host --uts=host)
@@ -84,17 +87,18 @@ else
     -e HOME=/tmp \
     -e MEGALINTER_FLAVOR="$MEGALINTER_FLAVOR" \
     -e VALIDATE_ALL_CODEBASE="true" \
-    -e APPLY_FIXES="${APPLY_FIXES:-all}" \
+    -e APPLY_FIXES="$apply_fixes" \
     -e UPDATED_SOURCES_REPORTER="true" \
     -e REPORT_OUTPUT_FOLDER="/tmp/lint/.output" \
+    "${linter_args[@]}" \
     -v "$REPO_ROOT:/tmp/lint:rw" \
     --rm \
     "$MEGALINTER_IMAGE" >/dev/null 2>&1 ||
     LINT_EXIT_CODE=$?
 
-  # Linters fix in place in the mounted workspace; this only restores files a
-  # linter rewrote outside it (e.g. via a temp copy).
-  if compgen -G "$REPO_ROOT/.output/updated_sources/*" >/dev/null; then
+  # Copy back only when MegaLinter applies fixes (APPLY_FIXES is all or a linter
+  # list): updated_sources also lists unfixed files, and stale ones undo edits.
+  if [[ "$fixes_applied" -eq 1 ]] && compgen -G "$REPO_ROOT/.output/updated_sources/*" >/dev/null; then
     cp -r "$REPO_ROOT/.output/updated_sources"/* "$REPO_ROOT/"
   fi
 
@@ -104,7 +108,9 @@ else
     echo "MegaLinter failed (exit code $LINT_EXIT_CODE). Check .output/ for details:"
     echo "  .output/megalinter.log        - Full run log"
     echo "  .output/linters_logs/          - Per-linter logs"
-    echo "  .output/updated_sources/       - Auto-fixed files (already copied back)"
+    if [[ "$fixes_applied" -eq 1 ]]; then
+      echo "  .output/updated_sources/       - Auto-fixed files (already copied back)"
+    fi
   fi
 
   exit "$LINT_EXIT_CODE"

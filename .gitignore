@@ -13,6 +13,7 @@ __pycache__/
 
 # Claude
 .claude/settings.local.json
+.claude/scheduled_tasks.lock
 
 # SSH agent
 agent.sock
@@ -47,13 +48,6 @@ Thumbs.db
 
 # Worktrees
 .worktrees/
-
-# Desloppify (ephemeral artifacts; state + query are tracked)
-.desloppify/external_review_sessions/
-.desloppify/review_packet_blind.json
-.desloppify/review_packets/
-.desloppify/state-typescript.json.bak
-.desloppify/subagents/
+.claude/worktrees/
 
 docs/plans
-.desloppify/

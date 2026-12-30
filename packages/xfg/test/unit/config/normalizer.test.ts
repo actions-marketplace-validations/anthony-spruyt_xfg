@@ -1,5 +1,7 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import { strict as assert } from "node:assert";
+import { parse as parseYaml } from "yaml";
+import { validateForSync } from "../../../src/config/validator.js";
 import {
   normalizeConfig,
   mergeSettings,
@@ -114,11 +116,9 @@ describe("normalizeConfig", () => {
 
       const result = normalizeConfig(raw, process.env);
 
-      // Both repos should have both files
       assert.equal(result.repos[0].files.length, 2);
       assert.equal(result.repos[1].files.length, 2);
 
-      // Check file names
       const repo1FileNames = result.repos[0].files.map((f) => f.fileName);
       assert.deepEqual(repo1FileNames, ["eslint.json", "prettier.json"]);
     });
@@ -144,7 +144,6 @@ describe("normalizeConfig", () => {
 
       const result = normalizeConfig(raw, process.env);
 
-      // Only prettier.json should be included
       assert.equal(result.repos[0].files.length, 1);
       assert.equal(result.repos[0].files[0].fileName, "prettier.json");
     });
@@ -170,7 +169,6 @@ describe("normalizeConfig", () => {
 
       const result = normalizeConfig(raw, process.env);
 
-      // Only prettier.json should be included
       assert.equal(result.repos[0].files.length, 1);
       assert.equal(result.repos[0].files[0].fileName, "prettier.json");
     });
@@ -200,11 +198,9 @@ describe("normalizeConfig", () => {
 
       const result = normalizeConfig(raw, process.env);
 
-      // repo1: only prettier.json
       assert.equal(result.repos[0].files.length, 1);
       assert.equal(result.repos[0].files[0].fileName, "prettier.json");
 
-      // repo2: only eslint.json
       assert.equal(result.repos[1].files.length, 1);
       assert.equal(result.repos[1].files[0].fileName, "eslint.json");
     });
@@ -229,7 +225,6 @@ describe("normalizeConfig", () => {
 
       const result = normalizeConfig(raw, process.env);
 
-      // Only prettier.json, with merged content
       assert.equal(result.repos[0].files.length, 1);
       assert.equal(result.repos[0].files[0].fileName, "prettier.json");
       assert.deepEqual(result.repos[0].files[0].content, {
@@ -344,7 +339,6 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // Override with text content - uses repo content only
       assert.equal(result.repos[0].files[0].content, "coverage\n.env");
     });
 
@@ -368,7 +362,6 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // Override with text array content - uses repo content only
       assert.deepEqual(result.repos[0].files[0].content, ["coverage", ".env"]);
     });
 
@@ -417,7 +410,6 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // String content always replaces - mergeStrategy is ignored
       assert.equal(result.repos[0].files[0].content, "coverage\n.env");
     });
 
@@ -441,7 +433,6 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // Text array content merged with append
       assert.deepEqual(result.repos[0].files[0].content, [
         "node_modules",
         "dist",
@@ -470,7 +461,6 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // Text array content merged with prepend - repo content before base
       assert.deepEqual(result.repos[0].files[0].content, [
         "coverage",
         ".env",
@@ -498,7 +488,6 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // Text array content with default replace - repo content replaces base
       assert.deepEqual(result.repos[0].files[0].content, ["coverage", ".env"]);
     });
 
@@ -604,11 +593,9 @@ describe("normalizeConfig", () => {
 
       const result = normalizeConfig(raw, process.env);
 
-      // Modify one repo's content
       (result.repos[0].files[0].content as Record<string, unknown>).key =
         "modified";
 
-      // Other repo should be unaffected
       assert.equal(
         (result.repos[1].files[0].content as Record<string, unknown>).key,
         "value"
@@ -769,9 +756,7 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // repo1 inherits root createOnly: true
       assert.equal(result.repos[0].files[0].createOnly, true);
-      // repo2 overrides to false
       assert.equal(result.repos[1].files[0].createOnly, false);
     });
 
@@ -1058,13 +1043,13 @@ describe("normalizeConfig", () => {
       const raw: RawConfig = {
         id: "test-config",
         files: {
-          ".gitignore": { content: "node_modules" }, // text content
+          ".gitignore": { content: "node_modules" },
         },
         repos: [
           {
             git: "git@github.com:org/repo.git",
             files: {
-              ".gitignore": { content: { invalid: "object" } }, // object content - type mismatch
+              ".gitignore": { content: { invalid: "object" } },
             },
           },
         ],
@@ -1524,9 +1509,7 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // repo1 inherits per-file deleteOrphaned: true
       assert.equal(result.repos[0].files[0].deleteOrphaned, true);
-      // repo2 overrides to false
       assert.equal(result.repos[1].files[0].deleteOrphaned, false);
     });
 
@@ -1561,14 +1544,13 @@ describe("normalizeConfig", () => {
           {
             git: "git@github.com:org/repo.git",
             files: {
-              "config.json": false, // excluded
+              "config.json": false,
             },
           },
         ],
       };
 
       const result = normalizeConfig(raw, process.env);
-      // Only settings.yaml should be included
       assert.equal(result.repos[0].files.length, 1);
       assert.equal(result.repos[0].files[0].fileName, "settings.yaml");
       assert.equal(result.repos[0].files[0].deleteOrphaned, true);
@@ -1578,20 +1560,20 @@ describe("normalizeConfig", () => {
       const raw: RawConfig = {
         id: "test-config",
         files: {
-          "file1.json": { content: {} }, // inherits global
-          "file2.json": { content: {}, deleteOrphaned: false }, // per-file overrides global
-          "file3.json": { content: {}, deleteOrphaned: true }, // per-file overrides global
+          "file1.json": { content: {} },
+          "file2.json": { content: {}, deleteOrphaned: false },
+          "file3.json": { content: {}, deleteOrphaned: true },
         },
         repos: [
           {
             git: "git@github.com:org/repo.git",
             files: {
-              "file2.json": { deleteOrphaned: true }, // per-repo overrides per-file
-              "file3.json": { deleteOrphaned: false }, // per-repo overrides per-file
+              "file2.json": { deleteOrphaned: true },
+              "file3.json": { deleteOrphaned: false },
             },
           },
         ],
-        deleteOrphaned: true, // global default
+        deleteOrphaned: true,
       };
 
       const result = normalizeConfig(raw, process.env);
@@ -1600,9 +1582,9 @@ describe("normalizeConfig", () => {
       const file2 = files.find((f) => f.fileName === "file2.json");
       const file3 = files.find((f) => f.fileName === "file3.json");
 
-      assert.equal(file1?.deleteOrphaned, true); // from global
-      assert.equal(file2?.deleteOrphaned, true); // per-repo overrides per-file false
-      assert.equal(file3?.deleteOrphaned, false); // per-repo overrides per-file true
+      assert.equal(file1?.deleteOrphaned, true);
+      assert.equal(file2?.deleteOrphaned, true);
+      assert.equal(file3?.deleteOrphaned, false);
     });
   });
 
@@ -1656,7 +1638,6 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // enforcement should be overridden, target inherited
       assert.equal(
         result.repos[0].settings?.rulesets?.["pr-rules"]?.enforcement,
         "disabled"
@@ -1699,7 +1680,6 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // Per-repo rules array should replace root rules array (not merge)
       assert.equal(
         result.repos[0].settings?.rulesets?.["pr-rules"]?.rules?.length,
         1
@@ -1749,7 +1729,6 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // Per-repo rules replace root rules entirely
       const prRule =
         result.repos[0].settings?.rulesets?.["pr-rules"]?.rules?.[0];
       assert.equal(prRule?.type, "pull_request");
@@ -1786,12 +1765,10 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // repo1 inherits root settings
       assert.equal(
         result.repos[0].settings?.rulesets?.["pr-rules"]?.enforcement,
         "active"
       );
-      // repo2 overrides enforcement
       assert.equal(
         result.repos[1].settings?.rulesets?.["pr-rules"]?.enforcement,
         "disabled"
@@ -1826,7 +1803,6 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // Both rulesets should exist
       assert.ok(result.repos[0].settings?.rulesets?.["pr-rules"]);
       assert.ok(result.repos[0].settings?.rulesets?.["release-rules"]);
     });
@@ -1908,20 +1884,17 @@ describe("normalizeConfig", () => {
       };
 
       const result = normalizeConfig(raw, process.env);
-      // Modify repo1's settings
       result.repos[0].settings!.rulesets!["pr-rules"]!.bypassActors!.push({
         actorId: 456,
         actorType: "User",
       });
 
-      // repo2 should be unaffected
       assert.equal(
         result.repos[1].settings?.rulesets?.["pr-rules"]?.bypassActors?.length,
         1
       );
     });
 
-    // $arrayMerge: directive with no base resolves to $values
     // (uses `as never` because TypeScript types don't include directive shape yet)
     test("$arrayMerge directive with no base resolves to $values", () => {
       const raw: RawConfig = {
@@ -2093,6 +2066,57 @@ describe("normalizeConfig", () => {
       assert.equal(actors?.[1]?.actorId, 9999);
     });
 
+    test("$arrayMerge: merge on bypassActors matches root actors by actorId", () => {
+      const raw: RawConfig = {
+        id: "test-config",
+        files: { "config.json": { content: {} } },
+        repos: [
+          {
+            git: "git@github.com:org/repo.git",
+            settings: {
+              rulesets: {
+                main: {
+                  bypassActors: {
+                    $arrayMerge: "merge",
+                    $values: [
+                      {
+                        actorId: 1,
+                        actorType: "Team",
+                        bypassMode: "pull_request",
+                      },
+                      {
+                        actorId: 3,
+                        actorType: "Integration",
+                        bypassMode: "always",
+                      },
+                    ],
+                  } as never,
+                },
+              },
+            },
+          },
+        ],
+        settings: {
+          rulesets: {
+            main: {
+              target: "branch",
+              bypassActors: [
+                { actorId: 1, actorType: "Team", bypassMode: "always" },
+                { actorId: 2, actorType: "Team", bypassMode: "always" },
+              ],
+            },
+          },
+        },
+      };
+
+      const result = normalizeConfig(raw, process.env);
+      assert.deepEqual(result.repos[0].settings?.rulesets?.main?.bypassActors, [
+        { actorId: 1, actorType: "Team", bypassMode: "pull_request" },
+        { actorId: 2, actorType: "Team", bypassMode: "always" },
+        { actorId: 3, actorType: "Integration", bypassMode: "always" },
+      ]);
+    });
+
     test("$arrayMerge: replace behaves same as default array replacement", () => {
       const raw: RawConfig = {
         id: "test-config",
@@ -2188,11 +2212,9 @@ describe("normalizeConfig", () => {
       const actors =
         result.repos[0].settings?.rulesets?.["pr-rules"]?.bypassActors;
       const rules = result.repos[0].settings?.rulesets?.["pr-rules"]?.rules;
-      // bypassActors: append
       assert.equal(actors?.length, 2);
       assert.equal(actors?.[0]?.actorId, 2740);
       assert.equal(actors?.[1]?.actorId, 9999);
-      // rules: prepend
       assert.equal(rules?.length, 2);
       assert.equal(rules?.[0]?.type, "required_signatures");
       assert.equal(rules?.[1]?.type, "pull_request");
@@ -2596,7 +2618,6 @@ describe("mergeSettings with repo", () => {
     assert.equal(result?.repo, undefined);
   });
 
-  // Labels merge tests
   test("mergeSettings merges root and per-repo labels (per-repo overrides root color)", () => {
     const root: RawRepoSettings = {
       labels: {
@@ -2911,7 +2932,6 @@ describe("group configuration", () => {
     const config = result.repos[0].files.find(
       (f) => f.fileName === "config.json"
     );
-    // Deep merge: root → group → repo
     assert.equal((config?.content as Record<string, unknown>).base, true);
     assert.equal((config?.content as Record<string, unknown>).fromGroup, true);
     assert.equal((config?.content as Record<string, unknown>).fromRepo, true);
@@ -2973,7 +2993,6 @@ describe("group configuration", () => {
     const result = normalizeConfig(raw, process.env);
     // With inherit:false on repo and no root definition of repo.json,
     // the repo file won't appear (it needs a root definition to be processed).
-    // This test verifies root and group files are excluded.
     const fileNames = result.repos[0].files.map((f) => f.fileName);
     assert.ok(!fileNames.includes("root.json"));
     assert.ok(!fileNames.includes("group.json"));
@@ -3157,7 +3176,6 @@ describe("group configuration", () => {
 
     const result = normalizeConfig(raw, process.env);
     const config = result.repos[0].files[0];
-    // override:true at repo level replaces all accumulated content (root + group)
     assert.deepStrictEqual(config.content, { fromRepo: true });
   });
 
@@ -3261,7 +3279,6 @@ describe("group configuration", () => {
     };
 
     const result = normalizeConfig(raw, process.env);
-    // Group's inherit:false discards root rulesets
     assert.ok(!result.repos[0].settings?.rulesets?.["root-protection"]);
     assert.ok(result.repos[0].settings?.rulesets?.["group-only-protection"]);
   });
@@ -3295,6 +3312,121 @@ describe("group configuration", () => {
       (f) => f.fileName === "script.sh"
     );
     assert.equal(script?.executable, true);
+  });
+
+  test("group vars merge onto root vars, group wins per key", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        "a.txt": { content: "x", template: true, vars: { a: "A", b: "B" } },
+      },
+      groups: {
+        g: {
+          files: { "a.txt": { vars: { b: "G" } } },
+        },
+      },
+      repos: [{ git: "git@github.com:org/repo.git", groups: ["g"] }],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    assert.deepStrictEqual(result.repos[0].files[0].vars, { a: "A", b: "G" });
+  });
+
+  test("group vars merge onto root vars when override:true replaces content", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        "a.txt": { content: "root", template: true, vars: { a: "A", b: "B" } },
+      },
+      groups: {
+        g: {
+          files: {
+            "a.txt": { content: "group", override: true, vars: { b: "G" } },
+          },
+        },
+      },
+      repos: [{ git: "git@github.com:org/repo.git", groups: ["g"] }],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    assert.equal(result.repos[0].files[0].content, "group");
+    assert.deepStrictEqual(result.repos[0].files[0].vars, { a: "A", b: "G" });
+  });
+
+  test("group vars on a file without root vars are kept", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: { "a.txt": { content: "x", template: true } },
+      groups: {
+        g: { files: { "a.txt": { vars: { b: "G" } } } },
+      },
+      repos: [{ git: "git@github.com:org/repo.git", groups: ["g"] }],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    assert.deepStrictEqual(result.repos[0].files[0].vars, { b: "G" });
+  });
+
+  test("group without vars keeps root vars", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        "a.txt": { content: "x", template: true, vars: { a: "A" } },
+      },
+      groups: {
+        g: { files: { "a.txt": { content: "y" } } },
+      },
+      repos: [{ git: "git@github.com:org/repo.git", groups: ["g"] }],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    assert.deepStrictEqual(result.repos[0].files[0].vars, { a: "A" });
+  });
+
+  test("group with empty vars keeps root vars", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        "a.txt": { content: "x", template: true, vars: { a: "A" } },
+      },
+      groups: {
+        g: { files: { "a.txt": { vars: {} } } },
+      },
+      repos: [{ git: "git@github.com:org/repo.git", groups: ["g"] }],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    assert.deepStrictEqual(result.repos[0].files[0].vars, { a: "A" });
+  });
+
+  test("vars stack across groups and repo vars win last", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        "a.txt": { content: "x", template: true, vars: { a: "A", b: "B" } },
+      },
+      groups: {
+        g1: { files: { "a.txt": { vars: { b: "G1", c: "G1" } } } },
+        g2: { files: { "a.txt": { vars: { c: "G2", d: "G2" } } } },
+      },
+      repos: [
+        {
+          git: "git@github.com:org/repo1.git",
+          groups: ["g1", "g2"],
+          files: { "a.txt": { vars: { d: "R" } } },
+        },
+        { git: "git@github.com:org/repo2.git" },
+      ],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    assert.deepStrictEqual(result.repos[0].files[0].vars, {
+      a: "A",
+      b: "G1",
+      c: "G2",
+      d: "R",
+    });
+    assert.deepStrictEqual(result.repos[1].files[0].vars, { a: "A", b: "B" });
   });
 
   test("repo prOptions override group prOptions", () => {
@@ -3487,7 +3619,6 @@ describe("group configuration", () => {
     const script = result.repos[0].files.find(
       (f) => f.fileName === "script.sh"
     );
-    // text array + text array with append = concatenation
     assert.ok(Array.isArray(script?.content));
     const lines = script?.content as string[];
     assert.ok(lines.includes("echo root"));
@@ -3523,7 +3654,6 @@ describe("group configuration", () => {
     const script = result.repos[0].files.find(
       (f) => f.fileName === "script.sh"
     );
-    // String overlay always replaces
     assert.equal(script?.content, "#!/bin/bash\necho group");
   });
 
@@ -3554,7 +3684,6 @@ describe("group configuration", () => {
     const config = result.repos[0].files.find(
       (f) => f.fileName === "config.sh"
     );
-    // Type mismatch: overlay wins
     assert.deepStrictEqual(config?.content, { key: "value" });
   });
 
@@ -3583,7 +3712,6 @@ describe("group configuration", () => {
 
     const result = normalizeConfig(raw, process.env);
     const config = result.repos[0].files[0];
-    // override:true with no overlay content = use existing content
     assert.deepStrictEqual(config.content, { fromRoot: true });
   });
 
@@ -3725,12 +3853,11 @@ describe("group configuration", () => {
       string,
       unknown
     >;
-    // Group overrides enforcement, keeps target from root
     assert.equal(rule?.target, "branch");
     assert.equal(rule?.enforcement, "evaluate");
   });
 
-  test("group settings ruleset: false accumulates opt-out marker", () => {
+  test("group settings ruleset: false opts the repo out of that ruleset", () => {
     const raw: RawConfig = {
       id: "test-config",
       files: {
@@ -3760,9 +3887,88 @@ describe("group configuration", () => {
     };
 
     const result = normalizeConfig(raw, process.env);
-    // mergeRawSettings accumulates false; mergeSettings then processes it
-    // keep-rule should remain present
-    assert.ok(result.repos[0].settings?.rulesets?.["keep-rule"]);
+    const rulesets = result.repos[0].settings?.rulesets;
+    assert.equal(rulesets?.["root-rule"], undefined);
+    assert.ok(rulesets?.["keep-rule"]);
+  });
+
+  test("group settings ruleset: false opts out a repo with inherit: false", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        "config.json": { content: { key: "value" } },
+      },
+      settings: {
+        rulesets: {
+          "root-rule": { target: "branch", enforcement: "active" },
+        },
+      },
+      groups: {
+        mygroup: {
+          settings: {
+            rulesets: {
+              "root-rule": false,
+            },
+          },
+        },
+      },
+      repos: [
+        {
+          git: "git@github.com:org/repo.git",
+          groups: ["mygroup"],
+          settings: {
+            rulesets: {
+              inherit: false,
+            },
+          },
+        },
+      ],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    assert.equal(result.repos[0].settings?.rulesets?.["root-rule"], undefined);
+  });
+
+  test("group settings ruleset: false yields to a repo ruleset object", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        "config.json": { content: { key: "value" } },
+      },
+      settings: {
+        rulesets: {
+          "root-rule": { target: "branch", enforcement: "active" },
+        },
+      },
+      groups: {
+        mygroup: {
+          settings: {
+            rulesets: {
+              "root-rule": false,
+            },
+          },
+        },
+      },
+      repos: [
+        {
+          git: "git@github.com:org/repo.git",
+          groups: ["mygroup"],
+          settings: {
+            rulesets: {
+              "root-rule": { target: "tag", enforcement: "evaluate" },
+            },
+          },
+        },
+      ],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    const rule = result.repos[0].settings?.rulesets?.["root-rule"] as Record<
+      string,
+      unknown
+    >;
+    assert.equal(rule?.target, "tag");
+    assert.equal(rule?.enforcement, "evaluate");
   });
 
   test("group settings repo: false opts out of repo settings", () => {
@@ -3793,7 +3999,6 @@ describe("group configuration", () => {
     };
 
     const result = normalizeConfig(raw, process.env);
-    // repo: false in group opts out of all repo settings
     assert.equal(result.repos[0].settings?.repo, undefined);
   });
 
@@ -3894,12 +4099,9 @@ describe("group configuration", () => {
 
     const result = normalizeConfig(raw, process.env);
     const labels = result.repos[0].settings?.labels;
-    // Group overrides bug label color/description
     assert.equal(labels?.bug?.color, "ff0000");
     assert.equal(labels?.bug?.description, "Group bug");
-    // feature from root preserved
     assert.ok(labels?.feature);
-    // enhancement from group added
     assert.equal(labels?.enhancement?.color, "a2eeef");
   });
 
@@ -3934,14 +4136,11 @@ describe("group configuration", () => {
 
     const result = normalizeConfig(raw, process.env);
     const labels = result.repos[0].settings?.labels;
-    // bug from root should be discarded
     assert.equal(labels?.bug, undefined);
-    // enhancement from group should be present
     assert.equal(labels?.enhancement?.color, "a2eeef");
   });
 
   test("group settings labels false opts out of specific label via repo", () => {
-    // Group accumulates false, then per-repo level inherits that
     const raw: RawConfig = {
       id: "test-config",
       files: {
@@ -3967,14 +4166,11 @@ describe("group configuration", () => {
 
     const result = normalizeConfig(raw, process.env);
     const labels = result.repos[0].settings?.labels;
-    // bug opted out via per-repo false
     assert.equal(labels?.bug, undefined);
-    // feature preserved
     assert.ok(labels?.feature);
   });
 
-  test("group settings labels accumulates false marker", () => {
-    // mergeRawSettings stores false; we verify feature label still present
+  test("group settings labels false opts the repo out of that label", () => {
     const raw: RawConfig = {
       id: "test-config",
       files: {
@@ -4000,9 +4196,44 @@ describe("group configuration", () => {
         {
           git: "git@github.com:org/repo.git",
           groups: ["mygroup"],
+        },
+      ],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    const labels = result.repos[0].settings?.labels;
+    assert.equal(labels?.bug, undefined);
+    assert.ok(labels?.feature);
+    assert.ok(labels?.enhancement);
+  });
+
+  test("group settings labels false opts out a repo with inherit: false", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        "config.json": { content: { key: "value" } },
+      },
+      settings: {
+        labels: {
+          bug: { color: "d73a4a" },
+        },
+      },
+      groups: {
+        mygroup: {
           settings: {
             labels: {
               bug: false,
+            },
+          },
+        },
+      },
+      repos: [
+        {
+          git: "git@github.com:org/repo.git",
+          groups: ["mygroup"],
+          settings: {
+            labels: {
+              inherit: false,
             },
           },
         },
@@ -4010,13 +4241,44 @@ describe("group configuration", () => {
     };
 
     const result = normalizeConfig(raw, process.env);
-    const labels = result.repos[0].settings?.labels;
-    // bug opted out
-    assert.equal(labels?.bug, undefined);
-    // feature from root preserved
-    assert.ok(labels?.feature);
-    // enhancement from group preserved
-    assert.ok(labels?.enhancement);
+    assert.equal(result.repos[0].settings?.labels?.bug, undefined);
+  });
+
+  test("group settings labels false yields to a repo label object", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        "config.json": { content: { key: "value" } },
+      },
+      settings: {
+        labels: {
+          bug: { color: "d73a4a" },
+        },
+      },
+      groups: {
+        mygroup: {
+          settings: {
+            labels: {
+              bug: false,
+            },
+          },
+        },
+      },
+      repos: [
+        {
+          git: "git@github.com:org/repo.git",
+          groups: ["mygroup"],
+          settings: {
+            labels: {
+              bug: { color: "ff0000" },
+            },
+          },
+        },
+      ],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    assert.equal(result.repos[0].settings?.labels?.bug?.color, "ff0000");
   });
 
   test("group settings deleteOrphaned overrides root", () => {
@@ -4211,7 +4473,6 @@ describe("group configuration", () => {
     const result = normalizeConfig(raw, process.env);
     const actors =
       result.repos[0].settings?.rulesets?.["pr-rules"]?.bypassActors;
-    // group-a's directive resolves to [1111], group-b appends [2222]
     assert.equal(actors?.length, 2);
     assert.equal(actors?.[0]?.actorId, 1111);
     assert.equal(actors?.[1]?.actorId, 2222);
@@ -4284,7 +4545,6 @@ describe("group configuration", () => {
     };
 
     const result = normalizeConfig(raw, process.env);
-    // inherit key should be stripped, group-rule present
     assert.ok(result.repos[0].settings?.rulesets?.["group-rule"]);
     assert.equal(result.repos[0].settings?.deleteOrphaned, true);
   });
@@ -4411,12 +4671,10 @@ describe("group configuration", () => {
 
     const result = normalizeConfig(raw, process.env);
     const bug = result.repos[0].settings?.labels?.bug;
-    // Group overrides color but description from root is preserved via mergeSettings
     assert.equal(bug?.color, "ff0000");
   });
 
   test("mergeRawSettings returns undefined when both base and overlay are undefined", () => {
-    // This is exercised when both root settings and group settings are undefined
     const raw: RawConfig = {
       id: "test-config",
       files: {
@@ -4438,7 +4696,6 @@ describe("group configuration", () => {
   });
 
   test("mergeRawSettings returns structuredClone of base when overlay has no settings", () => {
-    // Tests the path where overlay is undefined but base exists
     const raw: RawConfig = {
       id: "test-config",
       files: {
@@ -4457,7 +4714,7 @@ describe("group configuration", () => {
             },
           },
         },
-        groupB: {}, // no settings -> overlay is undefined
+        groupB: {},
       },
       repos: [
         {
@@ -4502,8 +4759,6 @@ describe("group configuration", () => {
     };
 
     const result = normalizeConfig(raw, process.env);
-    // Rulesets should be empty (inherit:false discarded root, no group rulesets added)
-    // But repo settings should still be there
     assert.equal(result.repos[0].settings?.rulesets, undefined);
     const repo = result.repos[0].settings?.repo as Record<string, unknown>;
     assert.equal(repo?.hasIssues, true);
@@ -4541,9 +4796,7 @@ describe("group configuration", () => {
     };
 
     const result = normalizeConfig(raw, process.env);
-    // Labels should be empty since inherit:false discarded root labels
     assert.equal(result.repos[0].settings?.labels, undefined);
-    // But rulesets should still be there
     assert.ok(result.repos[0].settings?.rulesets?.["rule"]);
   });
 
@@ -4571,9 +4824,7 @@ describe("group configuration", () => {
     };
 
     const result = normalizeConfig(raw, process.env);
-    // groupB overrides merge from root/groupA
     assert.equal(result.repos[0].prOptions?.merge, "force");
-    // groupA labels preserved
     assert.deepStrictEqual(result.repos[0].prOptions?.labels, ["from-A"]);
   });
 
@@ -4672,7 +4923,6 @@ describe("group configuration", () => {
     const newFile = result.repos[0].files.find(
       (f) => f.fileName === "new.json"
     );
-    // groupB merges onto groupA's accumulated value
     const content = newFile?.content as Record<string, unknown>;
     assert.equal(content.fromGroupA, true);
     assert.equal(content.fromGroupB, true);
@@ -4725,6 +4975,28 @@ describe("group extends", () => {
       (f) => f.fileName === "shared.json"
     );
     assert.deepStrictEqual(shared?.content, { source: "child", kept: true });
+  });
+
+  test("child vars merge onto parent vars", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {},
+      groups: {
+        parent: {
+          files: {
+            "a.txt": { content: "x", template: true, vars: { a: "P", b: "P" } },
+          },
+        },
+        child: {
+          extends: "parent",
+          files: { "a.txt": { vars: { b: "C" } } },
+        },
+      },
+      repos: [{ git: "git@github.com:org/repo.git", groups: ["child"] }],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    assert.deepStrictEqual(result.repos[0].files[0].vars, { a: "P", b: "C" });
   });
 
   test("multi-parent: extends array merges parents left-to-right", () => {
@@ -4807,7 +5079,6 @@ describe("group extends", () => {
     assert.ok(fileNames.includes("base.json"), "base appears");
     assert.ok(fileNames.includes("left.json"), "left appears");
     assert.ok(fileNames.includes("right.json"), "right appears");
-    // base.json should only appear once
     assert.equal(
       result.repos[0].files.filter((f) => f.fileName === "base.json").length,
       1,
@@ -5184,11 +5455,9 @@ describe("conditional group configuration", () => {
     };
 
     const result = normalizeConfig(raw, process.env);
-    // repo with both renovate + terraform -> matches
     const bothRepo = result.repos.find((r) => r.git.includes("both"));
     assert.ok(bothRepo?.files.find((f) => f.fileName === "combo.json"));
 
-    // repo with renovate only -> no match (anyOf not satisfied)
     const renovateOnly = result.repos.find((r) =>
       r.git.includes("renovate-only")
     );
@@ -5197,7 +5466,6 @@ describe("conditional group configuration", () => {
       undefined
     );
 
-    // repo with go only -> no match (allOf not satisfied)
     const goOnly = result.repos.find((r) => r.git.includes("go-only"));
     assert.equal(
       goOnly?.files.find((f) => f.fileName === "combo.json"),
@@ -5240,9 +5508,7 @@ describe("conditional group configuration", () => {
       (f) => f.fileName === "shared.json"
     );
     const content = shared?.content as Record<string, unknown>;
-    // Second conditional group wins for shared key
     assert.equal(content.source, "second");
-    // Both contribute unique keys
     assert.equal(content.first, true);
     assert.equal(content.second, true);
   });
@@ -5281,7 +5547,6 @@ describe("conditional group configuration", () => {
       (f) => f.fileName === "config.json"
     );
     const content = config?.content as Record<string, unknown>;
-    // All three layers contribute
     assert.equal(content.fromRoot, true);
     assert.equal(content.fromGroup, true);
     assert.equal(content.fromConditional, true);
@@ -5320,11 +5585,8 @@ describe("conditional group configuration", () => {
       (f) => f.fileName === "config.json"
     );
     const content = config?.content as Record<string, unknown>;
-    // Repo override wins for key
     assert.equal(content.key, "repo");
-    // Conditional group contributes extra
     assert.equal(content.extra, true);
-    // Root contributes base
     assert.equal(content.base, true);
   });
 
@@ -5410,10 +5672,8 @@ describe("conditional group configuration", () => {
 
     const result = normalizeConfig(raw, process.env);
     const fileNames = result.repos[0].files.map((f) => f.fileName);
-    // Root and group files should be discarded
     assert.ok(!fileNames.includes("root.json"));
     assert.ok(!fileNames.includes("group.json"));
-    // Only conditional file remains
     assert.ok(fileNames.includes("conditional.json"));
   });
 
@@ -5447,6 +5707,34 @@ describe("conditional group configuration", () => {
     const fileNames = result.repos[0].files.map((f) => f.fileName);
     assert.ok(fileNames.includes("keep.json"));
     assert.ok(!fileNames.includes("remove.json"));
+  });
+
+  test("conditional group vars merge onto group and root vars", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        "a.txt": { content: "x", template: true, vars: { a: "A", b: "B" } },
+      },
+      groups: {
+        mygroup: {
+          files: { "a.txt": { vars: { b: "G", c: "G" } } },
+        },
+      },
+      conditionalGroups: [
+        {
+          when: { anyOf: ["mygroup"] },
+          files: { "a.txt": { vars: { c: "CG" } } },
+        },
+      ],
+      repos: [{ git: "git@github.com:org/repo.git", groups: ["mygroup"] }],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+    assert.deepStrictEqual(result.repos[0].files[0].vars, {
+      a: "A",
+      b: "G",
+      c: "CG",
+    });
   });
 
   test("conditional group override:true replaces content instead of merging", () => {
@@ -6386,26 +6674,807 @@ describe("mergeRawSettings variables", () => {
   });
 });
 
-describe("normalizeConfig secrets", () => {
-  test("passes secrets config through to normalized config", () => {
+describe("mergeSettings secrets", () => {
+  test("repo-level inherit: false clears inherited secrets", () => {
+    const root: RawRootSettings = {
+      secrets: { ROOT_SECRET: { env: "ROOT_ENV" } },
+    };
+    const perRepo: RawRepoSettings = {
+      secrets: Object.assign(
+        { REPO_SECRET: { env: "REPO_ENV" } },
+        { inherit: false }
+      ) as RawRepoSettings["secrets"],
+    };
+    const result = mergeSettings(root, perRepo);
+    const secrets = result?.secrets as Record<string, unknown>;
+    assert.equal(secrets.ROOT_SECRET, undefined);
+    assert.deepStrictEqual(secrets.REPO_SECRET, { env: "REPO_ENV" });
+  });
+
+  test("SECRET_NAME: false opts out of a single inherited secret", () => {
+    const root: RawRootSettings = {
+      secrets: {
+        DROP_ME: { env: "DROP_ENV" },
+        KEEP_ME: { env: "KEEP_ENV" },
+      },
+    };
+    const perRepo: RawRepoSettings = {
+      secrets: { DROP_ME: false } as RawRepoSettings["secrets"],
+    };
+    const result = mergeSettings(root, perRepo);
+    const secrets = result?.secrets as Record<string, unknown>;
+    assert.equal(secrets.DROP_ME, undefined);
+    assert.deepStrictEqual(secrets.KEEP_ME, { env: "KEEP_ENV" });
+  });
+
+  test("repo-level secrets deleteOrphaned overrides root", () => {
+    const root: RawRootSettings = {
+      secrets: Object.assign(
+        { ROOT_SECRET: { env: "ROOT_ENV" } },
+        { deleteOrphaned: true }
+      ) as RawRootSettings["secrets"],
+    };
+    const perRepo: RawRepoSettings = {
+      secrets: Object.assign(
+        {},
+        { deleteOrphaned: false }
+      ) as RawRepoSettings["secrets"],
+    };
+    const result = mergeSettings(root, perRepo);
+    const secrets = result?.secrets as Record<string, unknown>;
+    assert.equal(secrets.deleteOrphaned, false);
+    assert.deepStrictEqual(secrets.ROOT_SECRET, { env: "ROOT_ENV" });
+  });
+
+  test("repo-level secrets inherit: false drops root deleteOrphaned", () => {
+    const root: RawRootSettings = {
+      secrets: Object.assign(
+        { ROOT_SECRET: { env: "ROOT_ENV" } },
+        { deleteOrphaned: true }
+      ) as RawRootSettings["secrets"],
+    };
+    const perRepo: RawRepoSettings = {
+      secrets: Object.assign(
+        { OWN: { env: "OWN_ENV" } },
+        { inherit: false }
+      ) as RawRepoSettings["secrets"],
+    };
+    const result = mergeSettings(root, perRepo);
+    const secrets = result?.secrets as Record<string, unknown>;
+    assert.equal(secrets.ROOT_SECRET, undefined);
+    assert.equal(secrets.deleteOrphaned, undefined);
+  });
+
+  test("repo-level secrets inherit: false keeps the layer's own deleteOrphaned", () => {
+    const root: RawRootSettings = {
+      secrets: Object.assign(
+        { ROOT_SECRET: { env: "ROOT_ENV" } },
+        { deleteOrphaned: true }
+      ) as RawRootSettings["secrets"],
+    };
+    const perRepo: RawRepoSettings = {
+      secrets: Object.assign(
+        { OWN: { env: "OWN_ENV" } },
+        { inherit: false, deleteOrphaned: false }
+      ) as RawRepoSettings["secrets"],
+    };
+    const result = mergeSettings(root, perRepo);
+    const secrets = result?.secrets as Record<string, unknown>;
+    assert.equal(secrets.deleteOrphaned, false);
+  });
+
+  test("secrets with a deleteOrphaned-only repo layer survive as actionable", () => {
+    const perRepo: RawRepoSettings = {
+      secrets: Object.assign(
+        {},
+        { deleteOrphaned: true }
+      ) as RawRepoSettings["secrets"],
+    };
+    const result = mergeSettings(undefined, perRepo);
+    assert.equal(
+      (result?.secrets as Record<string, unknown>)?.deleteOrphaned,
+      true
+    );
+  });
+
+  test("empty merged secrets collapse to undefined", () => {
+    const root: RawRootSettings = {
+      secrets: { ONLY: { env: "ONLY_ENV" } },
+    };
+    const perRepo: RawRepoSettings = {
+      secrets: Object.assign(
+        {},
+        { inherit: false }
+      ) as RawRepoSettings["secrets"],
+    };
+    const result = mergeSettings(root, perRepo);
+    assert.equal(result?.secrets, undefined);
+  });
+
+  test("repo secret with different case replaces the root secret", () => {
+    const root: RawRootSettings = {
+      secrets: { MY_SECRET: { env: "ROOT_ENV" }, OTHER: { env: "OTHER_ENV" } },
+    };
+    const perRepo: RawRepoSettings = {
+      secrets: { my_secret: { env: "REPO_ENV" } },
+    };
+    const result = mergeSettings(root, perRepo);
+    const secrets = result?.secrets as Record<string, unknown>;
+    assert.equal(
+      Object.keys(secrets).filter((k) => k.toUpperCase() === "MY_SECRET")
+        .length,
+      1
+    );
+    assert.deepStrictEqual(secrets.my_secret, { env: "REPO_ENV" });
+    assert.equal(secrets.MY_SECRET, undefined);
+  });
+});
+
+describe("mergeRawSettings secrets", () => {
+  test("group-level secrets merge into a repo in that group", () => {
     const raw: RawConfig = {
       id: "test-config",
       files: { "f.json": { content: {} } },
-      repos: [{ git: "git@github.com:org/repo.git" }],
-      secrets: {
-        MY_SECRET: { env: "SOURCE_VAR" },
-        deleteOrphaned: true,
+      settings: {
+        secrets: { ROOT_SECRET: { env: "ROOT_ENV" } },
       },
+      groups: {
+        frontend: {
+          settings: {
+            secrets: { GROUP_SECRET: { env: "GROUP_ENV" } },
+          },
+        },
+      },
+      repos: [
+        { git: "https://github.com/o/web.git", groups: ["frontend"] },
+        { git: "https://github.com/o/api.git" },
+      ],
     };
     const config = normalizeConfig(raw, {});
 
+    const webSecrets = config.repos[0].settings?.secrets as Record<
+      string,
+      unknown
+    >;
+    assert.deepStrictEqual(webSecrets.ROOT_SECRET, { env: "ROOT_ENV" });
+    assert.deepStrictEqual(webSecrets.GROUP_SECRET, { env: "GROUP_ENV" });
+
+    const apiSecrets = config.repos[1].settings?.secrets as Record<
+      string,
+      unknown
+    >;
+    assert.deepStrictEqual(apiSecrets.ROOT_SECRET, { env: "ROOT_ENV" });
+    assert.equal(apiSecrets.GROUP_SECRET, undefined);
+  });
+
+  test("group-level inherit: false discards root secrets", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: { "f.json": { content: {} } },
+      settings: {
+        secrets: { ROOT_SECRET: { env: "ROOT_ENV" } },
+      },
+      groups: {
+        isolated: {
+          settings: {
+            secrets: Object.assign(
+              { GROUP_SECRET: { env: "GROUP_ENV" } },
+              { inherit: false }
+            ) as RawRepoSettings["secrets"],
+          },
+        },
+      },
+      repos: [{ git: "https://github.com/o/r.git", groups: ["isolated"] }],
+    };
+    const config = normalizeConfig(raw, {});
+    const secrets = config.repos[0].settings?.secrets as Record<
+      string,
+      unknown
+    >;
+    assert.equal(secrets.ROOT_SECRET, undefined);
+    assert.deepStrictEqual(secrets.GROUP_SECRET, { env: "GROUP_ENV" });
+  });
+});
+
+describe("mergeRawSettings variables deleteOrphaned under inherit: false", () => {
+  test("group-level inherit: false drops root variables.deleteOrphaned", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: { "f.json": { content: {} } },
+      settings: {
+        variables: Object.assign(
+          { ROOT_VAR: "value" },
+          { deleteOrphaned: true }
+        ) as RawRootSettings["variables"],
+      },
+      groups: {
+        isolated: {
+          settings: {
+            variables: Object.assign(
+              { X: "1" },
+              { inherit: false }
+            ) as RawRepoSettings["variables"],
+          },
+        },
+      },
+      repos: [{ git: "https://github.com/o/r.git", groups: ["isolated"] }],
+    };
+    const config = normalizeConfig(raw, {});
+    const vars = config.repos[0].settings?.variables as Record<string, unknown>;
+    assert.equal(vars.ROOT_VAR, undefined);
+    assert.equal(vars.X, "1");
+    assert.equal(vars.deleteOrphaned, undefined);
+  });
+});
+
+describe("mergeSettings collaborators", () => {
+  test("inherits root collaborators", () => {
+    const result = mergeSettings(
+      { collaborators: { users: ["bot"] } },
+      undefined
+    );
+    assert.deepStrictEqual(result?.collaborators, { users: ["bot"] });
+  });
+
+  test("a plain repo list replaces the root users", () => {
+    const result = mergeSettings(
+      { collaborators: { users: ["bot"] } },
+      { collaborators: { users: ["other"] } }
+    );
+    assert.deepStrictEqual(result?.collaborators, { users: ["other"] });
+  });
+
+  test("an append directive grows the root users", () => {
+    const result = mergeSettings({ collaborators: { users: ["bot"] } }, {
+      collaborators: {
+        users: { $arrayMerge: "append", $values: ["other"] },
+      },
+    } as unknown as RawRepoSettings);
+    assert.deepStrictEqual(result?.collaborators, { users: ["bot", "other"] });
+  });
+
+  test("a repo that omits users inherits them", () => {
+    const result = mergeSettings(
+      { collaborators: { users: ["bot"] } },
+      { collaborators: { deleteOrphaned: true } }
+    );
+    assert.deepStrictEqual(result?.collaborators, {
+      users: ["bot"],
+      deleteOrphaned: true,
+    });
+  });
+
+  test("dedupes users case-insensitively after an append, first spelling wins", () => {
+    const result = mergeSettings({ collaborators: { users: ["Bot"] } }, {
+      collaborators: {
+        users: { $arrayMerge: "append", $values: ["bot", "BOT", "other"] },
+      },
+    } as unknown as RawRepoSettings);
+    assert.deepStrictEqual(result?.collaborators, { users: ["Bot", "other"] });
+  });
+
+  test("dedupes users case-insensitively inside one list", () => {
+    const result = mergeSettings(undefined, {
+      collaborators: { users: ["bot", "BOT", "other"] },
+    });
+    assert.deepStrictEqual(result?.collaborators, { users: ["bot", "other"] });
+  });
+
+  test("inherit: false drops inherited users", () => {
+    const result = mergeSettings(
+      { collaborators: { users: ["bot"] } },
+      { collaborators: { inherit: false, users: ["only"] } }
+    );
+    assert.deepStrictEqual(result?.collaborators, { users: ["only"] });
+  });
+
+  test("inherit: false drops inherited deleteOrphaned", () => {
+    const result = mergeSettings(
+      { collaborators: { users: ["bot"], deleteOrphaned: true } },
+      { collaborators: { inherit: false, users: ["only"] } }
+    );
+    assert.deepStrictEqual(result?.collaborators, { users: ["only"] });
+  });
+
+  test("inherit: false keeps the layer's own deleteOrphaned", () => {
+    const result = mergeSettings(
+      { collaborators: { users: ["bot"], deleteOrphaned: true } },
+      {
+        collaborators: {
+          inherit: false,
+          users: ["only"],
+          deleteOrphaned: false,
+        },
+      }
+    );
+    assert.deepStrictEqual(result?.collaborators, {
+      users: ["only"],
+      deleteOrphaned: false,
+    });
+  });
+
+  test("repo deleteOrphaned overrides root", () => {
+    const result = mergeSettings(
+      { collaborators: { users: ["bot"], deleteOrphaned: true } },
+      { collaborators: { deleteOrphaned: false } }
+    );
+    assert.deepStrictEqual(result?.collaborators, {
+      users: ["bot"],
+      deleteOrphaned: false,
+    });
+  });
+
+  test("collapses to undefined when no users and no deleteOrphaned", () => {
+    const result = mergeSettings(
+      { collaborators: { users: ["bot"] } },
+      { collaborators: { inherit: false } }
+    );
+    assert.equal(result?.collaborators, undefined);
+  });
+});
+
+describe("mergeRawSettings collaborators", () => {
+  test("each layer's plain list replaces the one before", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      settings: { collaborators: { users: ["root-bot"] } },
+      groups: {
+        g: { settings: { collaborators: { users: ["group-bot"] } } },
+      },
+      repos: [
+        {
+          git: "https://github.com/o/r.git",
+          groups: ["g"],
+          settings: { collaborators: { users: ["repo-bot"] } },
+        },
+      ],
+    };
+    const config = normalizeConfig(raw, {});
+    assert.deepStrictEqual(config.repos[0].settings?.collaborators, {
+      users: ["repo-bot"],
+    });
+  });
+
+  test("append directives grow the list across root, group and repo", () => {
+    const append = (user: string) => ({
+      $arrayMerge: "append",
+      $values: [user],
+    });
+    const raw = {
+      id: "test-config",
+      settings: { collaborators: { users: ["root-bot"] } },
+      groups: {
+        g: { settings: { collaborators: { users: append("group-bot") } } },
+      },
+      repos: [
+        {
+          git: "https://github.com/o/r.git",
+          groups: ["g"],
+          settings: { collaborators: { users: append("repo-bot") } },
+        },
+      ],
+    } as unknown as RawConfig;
+    const config = normalizeConfig(raw, {});
+    assert.deepStrictEqual(config.repos[0].settings?.collaborators, {
+      users: ["root-bot", "group-bot", "repo-bot"],
+    });
+  });
+
+  test("group inherit: false drops root users and deleteOrphaned", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      settings: {
+        collaborators: { users: ["root-bot"], deleteOrphaned: true },
+      },
+      groups: {
+        g: {
+          settings: { collaborators: { inherit: false, users: ["g-bot"] } },
+        },
+      },
+      repos: [{ git: "https://github.com/o/r.git", groups: ["g"] }],
+    };
+    const config = normalizeConfig(raw, {});
+    assert.deepStrictEqual(config.repos[0].settings?.collaborators, {
+      users: ["g-bot"],
+    });
+  });
+
+  test("a conditional group's plain list replaces the root users", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      settings: { collaborators: { users: ["root-bot"] } },
+      groups: { g: {} },
+      conditionalGroups: [
+        {
+          when: { allOf: ["g"] },
+          settings: { collaborators: { users: ["cond-bot"] } },
+        },
+      ],
+      repos: [{ git: "https://github.com/o/r.git", groups: ["g"] }],
+    };
+    const config = normalizeConfig(raw, {});
+    assert.deepStrictEqual(config.repos[0].settings?.collaborators, {
+      users: ["cond-bot"],
+    });
+  });
+});
+
+describe("$matchBy through normalizeConfig", () => {
+  test("merges the issue's Mergify queue_rules example end to end", () => {
+    const raw = parseYaml(`
+id: test-config
+files:
+  .mergify.yml:
+    content:
+      queue_rules:
+        - name: default
+          merge_conditions:
+            - check-success = lint
+        - name: hotfix
+          merge_conditions:
+            - label = hotfix
+groups:
+  ci-repo:
+    files:
+      .mergify.yml:
+        content:
+          queue_rules:
+            $arrayMerge: merge
+            $matchBy: name
+            $values:
+              - name: default
+                merge_conditions:
+                  $arrayMerge: append
+                  $values:
+                    - check-success = repo-summary / Check Results
+repos:
+  - git: git@github.com:org/plain.git
+  - git: git@github.com:org/ci.git
+    groups: [ci-repo]
+`) as RawConfig;
+
+    validateForSync(raw);
+    const result = normalizeConfig(raw, process.env);
+
+    assert.deepStrictEqual(result.repos[0].files[0].content, {
+      queue_rules: [
+        { name: "default", merge_conditions: ["check-success = lint"] },
+        { name: "hotfix", merge_conditions: ["label = hotfix"] },
+      ],
+    });
+    assert.deepStrictEqual(result.repos[1].files[0].content, {
+      queue_rules: [
+        {
+          name: "default",
+          merge_conditions: [
+            "check-success = lint",
+            "check-success = repo-summary / Check Results",
+          ],
+        },
+        { name: "hotfix", merge_conditions: ["label = hotfix"] },
+      ],
+    });
+  });
+
+  test("names the file when a group layer misuses $matchBy", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        ".mergify.yml": { content: { queue_rules: [{ name: "default" }] } },
+      },
+      groups: {
+        "ci-repo": {
+          files: {
+            ".mergify.yml": {
+              content: {
+                queue_rules: {
+                  $arrayMerge: "append",
+                  $matchBy: "name",
+                  $values: [{ name: "default" }],
+                },
+              },
+            },
+          },
+        },
+      },
+      repos: [{ git: "git@github.com:org/repo.git", groups: ["ci-repo"] }],
+    };
+
+    assert.throws(() => normalizeConfig(raw, process.env), {
+      name: "ValidationError",
+      message:
+        ".mergify.yml: queue_rules: $matchBy requires $arrayMerge: merge, got 'append'",
+    });
+  });
+
+  test("names the file when a repo override has a duplicate key value", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        ".mergify.yml": {
+          content: { queue_rules: [{ name: "default" }, { name: "default" }] },
+        },
+      },
+      repos: [
+        {
+          git: "git@github.com:org/repo.git",
+          files: {
+            ".mergify.yml": {
+              content: {
+                queue_rules: {
+                  $arrayMerge: "merge",
+                  $matchBy: "name",
+                  $values: [{ name: "default", batch_size: 2 }],
+                },
+              },
+            },
+          },
+        },
+      ],
+    };
+
+    assert.throws(() => normalizeConfig(raw, process.env), {
+      name: "ValidationError",
+      message:
+        ".mergify.yml: queue_rules: base items 0 and 1 share $matchBy name 'default'",
+    });
+  });
+
+  test("names the file when root content misuses $matchBy under a repo override", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        ".mergify.yml": {
+          content: {
+            queue_rules: {
+              $arrayMerge: "append",
+              $matchBy: "name",
+              $values: [{ name: "a" }],
+            },
+          },
+        },
+      },
+      repos: [
+        {
+          git: "git@github.com:org/repo.git",
+          files: {
+            ".mergify.yml": {
+              content: {
+                queue_rules: {
+                  $arrayMerge: "append",
+                  $values: [{ name: "b" }],
+                },
+              },
+            },
+          },
+        },
+      ],
+    };
+
+    assert.throws(() => normalizeConfig(raw, process.env), {
+      name: "ValidationError",
+      message:
+        ".mergify.yml: queue_rules: $matchBy requires $arrayMerge: merge, got 'append'",
+    });
+  });
+
+  test("names the file when override content misuses $matchBy", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: { ".mergify.yml": { content: { queue_rules: [] } } },
+      repos: [
+        {
+          git: "git@github.com:org/repo.git",
+          files: {
+            ".mergify.yml": {
+              override: true,
+              content: {
+                queue_rules: {
+                  $arrayMerge: "prepend",
+                  $matchBy: "name",
+                  $values: [{ name: "default" }],
+                },
+              },
+            },
+          },
+        },
+      ],
+    };
+
+    assert.throws(() => normalizeConfig(raw, process.env), {
+      name: "ValidationError",
+      message:
+        ".mergify.yml: queue_rules: $matchBy requires $arrayMerge: merge, got 'prepend'",
+    });
+  });
+
+  test("names the file when override content has $matchBy without $arrayMerge", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: { ".mergify.yml": { content: { queue_rules: [] } } },
+      repos: [
+        {
+          git: "git@github.com:org/repo.git",
+          files: {
+            ".mergify.yml": {
+              override: true,
+              content: {
+                queue_rules: {
+                  $matchBy: "name",
+                  $values: [{ name: "default" }],
+                },
+              },
+            },
+          },
+        },
+      ],
+    };
+
+    assert.throws(() => normalizeConfig(raw, process.env), {
+      name: "ValidationError",
+      message:
+        ".mergify.yml: queue_rules: $matchBy requires $arrayMerge: merge, got none",
+    });
+  });
+
+  test("matches ruleset bypass actors by the chosen key in a group layer", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      settings: {
+        rulesets: {
+          main: {
+            bypassActors: [
+              { actorId: 1, actorType: "Team", bypassMode: "always" },
+              { actorId: 2, actorType: "Team", bypassMode: "always" },
+            ],
+          },
+        },
+      },
+      groups: {
+        strict: {
+          settings: {
+            rulesets: {
+              main: {
+                bypassActors: {
+                  $arrayMerge: "merge",
+                  $matchBy: "actorId",
+                  $values: [{ actorId: 2, bypassMode: "pull_request" }],
+                },
+              },
+            },
+          },
+        },
+      },
+      repos: [{ git: "git@github.com:org/repo.git", groups: ["strict"] }],
+    } as unknown as RawConfig;
+
+    validateForSync(raw);
+    const result = normalizeConfig(raw, process.env);
+
     assert.deepStrictEqual(
-      (config.secrets as Record<string, unknown>)["MY_SECRET"],
-      { env: "SOURCE_VAR" }
+      result.repos[0].settings?.rulesets?.main.bypassActors,
+      [
+        { actorId: 1, actorType: "Team", bypassMode: "always" },
+        { actorId: 2, actorType: "Team", bypassMode: "pull_request" },
+      ]
     );
-    assert.equal(
-      (config.secrets as Record<string, unknown>)["deleteOrphaned"],
-      true
-    );
+  });
+
+  test("names the ruleset when a repo override misuses $matchBy", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      settings: {
+        rulesets: {
+          main: { bypassActors: [{ actorId: 1, actorType: "Team" }] },
+        },
+      },
+      repos: [
+        {
+          git: "git@github.com:org/repo.git",
+          settings: {
+            rulesets: {
+              main: {
+                bypassActors: {
+                  $arrayMerge: "merge",
+                  $matchBy: "actorId",
+                  $values: [{ actorType: "Team" }],
+                },
+              },
+            },
+          },
+        },
+      ],
+    } as unknown as RawConfig;
+
+    assert.throws(() => normalizeConfig(raw, process.env), {
+      name: "ValidationError",
+      message:
+        "ruleset 'main': bypassActors: overlay item 0 has no $matchBy key 'actorId'",
+    });
+  });
+});
+
+describe("merge directives on content with no overlay", () => {
+  const queueRules = (values: unknown[]) => ({
+    queue_rules: { $arrayMerge: "merge", $matchBy: "name", $values: values },
+  });
+
+  test("resolves directives in root content no layer merges onto", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        ".mergify.yml": { content: queueRules([{ name: "default" }]) },
+      },
+      repos: [{ git: "git@github.com:org/repo.git" }],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+
+    assert.deepStrictEqual(result.repos[0].files[0].content, {
+      queue_rules: [{ name: "default" }],
+    });
+  });
+
+  test("resolves directives in a group's override content", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        ".mergify.yml": { content: { queue_rules: [{ name: "base" }] } },
+      },
+      groups: {
+        "ci-repo": {
+          files: {
+            ".mergify.yml": {
+              override: true,
+              content: queueRules([{ name: "default" }]),
+            },
+          },
+        },
+      },
+      repos: [{ git: "git@github.com:org/repo.git", groups: ["ci-repo"] }],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+
+    assert.deepStrictEqual(result.repos[0].files[0].content, {
+      queue_rules: [{ name: "default" }],
+    });
+  });
+
+  test("resolves directives in object content that replaces text content", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: { "config.json": { content: "plain text" } },
+      repos: [
+        {
+          git: "git@github.com:org/repo.git",
+          files: {
+            "config.json": { content: queueRules([{ name: "default" }]) },
+          },
+        },
+      ],
+    };
+
+    const result = normalizeConfig(raw, process.env);
+
+    assert.deepStrictEqual(result.repos[0].files[0].content, {
+      queue_rules: [{ name: "default" }],
+    });
+  });
+
+  test("validates directives in root content no layer merges onto", () => {
+    const raw: RawConfig = {
+      id: "test-config",
+      files: {
+        ".mergify.yml": { content: queueRules([{ name: "a" }, { name: "a" }]) },
+      },
+      repos: [{ git: "git@github.com:org/repo.git" }],
+    };
+
+    assert.throws(() => normalizeConfig(raw, process.env), {
+      name: "ValidationError",
+      message:
+        ".mergify.yml: queue_rules: $values items 0 and 1 share $matchBy name 'a'",
+    });
   });
 });

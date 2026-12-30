@@ -7,7 +7,10 @@ import type {
   IRepoSettingsProcessor,
   ILabelsProcessor,
   ICodeScanningProcessor,
+  IActionsProcessor,
   IVariablesProcessor,
+  ICollaboratorsProcessor,
+  IEnvironmentsProcessor,
   BaseProcessorResult,
 } from "../settings/index.js";
 import type { RepoInfo } from "../repo/index.js";
@@ -25,23 +28,36 @@ export type RepoSettingsProcessorFactory =
 export type LabelsProcessorFactory = SettingsProcessorFactory<ILabelsProcessor>;
 export type CodeScanningProcessorFactory =
   SettingsProcessorFactory<ICodeScanningProcessor>;
+export type ActionsProcessorFactory =
+  SettingsProcessorFactory<IActionsProcessor>;
 export type VariablesProcessorFactory =
   SettingsProcessorFactory<IVariablesProcessor>;
+export type CollaboratorsProcessorFactory =
+  SettingsProcessorFactory<ICollaboratorsProcessor>;
+export type EnvironmentsProcessorFactory =
+  SettingsProcessorFactory<IEnvironmentsProcessor>;
 
 export type SettingsKind =
-  "rulesets" | "labels" | "repo" | "codeScanning" | "variables";
+  | "rulesets"
+  | "labels"
+  | "repo"
+  | "codeScanning"
+  | "actions"
+  | "variables"
+  | "collaborators"
+  | "environments";
 
 export interface SettingsProcessorFactories {
   rulesets: RulesetProcessorFactory;
   labels: LabelsProcessorFactory;
   repo: RepoSettingsProcessorFactory;
   codeScanning: CodeScanningProcessorFactory;
+  actions: ActionsProcessorFactory;
   variables: VariablesProcessorFactory;
+  collaborators: CollaboratorsProcessorFactory;
+  environments: EnvironmentsProcessorFactory;
 }
 
-/**
- * Dependencies for the sync command (dependency injection).
- */
 export interface SyncDependencies {
   processorFactory?: ProcessorFactory;
   lifecycleManager?: IRepoLifecycleManager;
@@ -61,6 +77,8 @@ export interface SyncOptions extends SharedOptions {
   merge?: MergeMode;
   mergeStrategy?: MergeStrategy;
   deleteBranch?: boolean;
+  noAi?: boolean;
+  renderDir?: string;
 }
 
 export interface SyncResultEntry {
@@ -77,10 +95,6 @@ export interface SettingsResult extends BaseProcessorResult {
   warnings?: string[];
 }
 
-/**
- * Context for applying repo settings (rulesets, labels, repo config).
- * Groups parameters that were previously passed individually.
- */
 export interface ApplyRepoSettingsContext {
   repoConfig: RepoConfig;
   repoInfo: RepoInfo;

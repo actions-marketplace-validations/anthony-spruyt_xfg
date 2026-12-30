@@ -9,10 +9,16 @@ import {
   attachValidationDetails,
 } from "../../../src/shared/gh-api-utils.js";
 import {
+  GitHubTokenProvider,
   isHttp404Error,
+  noAppInstallationMessage,
   resolveGitHubToken,
 } from "../../../src/shared/gh-token-utils.js";
 import { parseApiJson } from "../../../src/shared/json-utils.js";
+import {
+  GitHubHostNotAllowedError,
+  GitHubHostPolicy,
+} from "../../../src/shared/github-host-policy.js";
 import type { GitHubRepoInfo } from "../../../src/repo/index.js";
 
 function makeRepoInfo(overrides: Partial<GitHubRepoInfo> = {}): GitHubRepoInfo {
@@ -168,11 +174,11 @@ describe("resolveGitHubToken", () => {
     assert.deepEqual(result, { token: undefined, skipped: false });
   });
 
-  test("logs debug message on error", async () => {
-    const debugMessages: string[] = [];
+  test("warns when falling back to envToken on error", async () => {
+    const warnMessages: string[] = [];
     const log = {
-      debug: (msg: string) => debugMessages.push(msg),
-      warn: () => {},
+      debug: () => {},
+      warn: (msg: string) => warnMessages.push(msg),
     };
     const tokenManager = {
       getTokenForRepo: async () => {
@@ -186,10 +192,10 @@ describe("resolveGitHubToken", () => {
       log,
       envToken: "fallback",
     });
-    assert.equal(debugMessages.length, 1);
-    assert.match(debugMessages[0], /auth failed/);
-    assert.match(debugMessages[0], /my-repo/);
-    assert.match(debugMessages[0], /falling back to GH_TOKEN/);
+    assert.equal(warnMessages.length, 1);
+    assert.match(warnMessages[0], /auth failed/);
+    assert.match(warnMessages[0], /my-repo/);
+    assert.match(warnMessages[0], /falling back to the environment token/);
   });
 
   test("warns 'no fallback' when no envToken on error", async () => {
@@ -211,6 +217,136 @@ describe("resolveGitHubToken", () => {
     });
     assert.equal(warnMessages.length, 1);
     assert.match(warnMessages[0], /no fallback token available/);
+  });
+});
+
+describe("resolveGitHubToken host allowlist", () => {
+  const gheRepo = makeRepoInfo({
+    host: "attacker.example",
+    gitUrl: "https://attacker.example/test-owner/test-repo.git",
+  });
+
+  test("refuses a host outside the allowlist instead of running tokenless", async () => {
+    await assert.rejects(
+      () =>
+        resolveGitHubToken({
+          repoInfo: gheRepo,
+          tokenManager: null,
+          context: "ctx",
+          envToken: "env-token",
+          hostPolicy: new GitHubHostPolicy(),
+        }),
+      (error: unknown) =>
+        error instanceof GitHubHostNotAllowedError &&
+        /attacker\.example/.test(error.message) &&
+        /XFG_ALLOWED_GITHUB_HOSTS/.test(error.message) &&
+        !error.message.includes("env-token")
+    );
+  });
+
+  test("never asks the token manager about a host outside the allowlist", async () => {
+    let calls = 0;
+    await assert.rejects(
+      () =>
+        resolveGitHubToken({
+          repoInfo: gheRepo,
+          tokenManager: {
+            getTokenForRepo: async () => {
+              calls++;
+              return "app-token";
+            },
+          },
+          context: "ctx",
+          envToken: "env-token",
+          hostPolicy: new GitHubHostPolicy(),
+        }),
+      GitHubHostNotAllowedError
+    );
+    assert.equal(calls, 0);
+  });
+
+  test("does not fall back to the env token when the manager rejects the host", async () => {
+    await assert.rejects(
+      () =>
+        resolveGitHubToken({
+          repoInfo: gheRepo,
+          tokenManager: {
+            getTokenForRepo: async () => {
+              throw new GitHubHostNotAllowedError("attacker.example");
+            },
+          },
+          context: "ctx",
+          envToken: "env-token",
+          hostPolicy: new GitHubHostPolicy(["attacker.example"]),
+        }),
+      GitHubHostNotAllowedError
+    );
+  });
+
+  test("defaults to github.com only when no policy is passed", async () => {
+    await assert.rejects(
+      () =>
+        resolveGitHubToken({
+          repoInfo: gheRepo,
+          tokenManager: null,
+          context: "ctx",
+          envToken: "env-token",
+        }),
+      GitHubHostNotAllowedError
+    );
+  });
+
+  test("hands the env token to an allowed GHES host", async () => {
+    const result = await resolveGitHubToken({
+      repoInfo: gheRepo,
+      tokenManager: null,
+      context: "ctx",
+      envToken: "env-token",
+      hostPolicy: new GitHubHostPolicy(["attacker.example"]),
+    });
+    assert.deepEqual(result, { token: "env-token", skipped: false });
+  });
+
+  test("GitHubTokenProvider applies its host policy", async () => {
+    const provider = new GitHubTokenProvider(
+      { getTokenForRepo: async () => "app-token" },
+      "env-token",
+      undefined,
+      new GitHubHostPolicy()
+    );
+    await assert.rejects(
+      () => provider.getToken(gheRepo, "ctx"),
+      GitHubHostNotAllowedError
+    );
+  });
+});
+
+describe("noAppInstallationMessage", () => {
+  test("names the owner", () => {
+    assert.equal(
+      noAppInstallationMessage("org-b"),
+      "No GitHub App installation found for org-b"
+    );
+  });
+});
+
+describe("GitHubTokenProvider", () => {
+  test("resolves via the token manager with envToken fallback", async () => {
+    const provider = new GitHubTokenProvider(
+      { getTokenForRepo: async () => undefined as unknown as string },
+      "env-token"
+    );
+    const result = await provider.getToken(makeRepoInfo(), "ctx");
+    assert.deepEqual(result, { token: "env-token", skipped: false });
+  });
+
+  test("reports skipped when the owner has no installation", async () => {
+    const provider = new GitHubTokenProvider(
+      { getTokenForRepo: async () => null },
+      "env-token"
+    );
+    const result = await provider.getToken(makeRepoInfo(), "ctx");
+    assert.deepEqual(result, { token: undefined, skipped: true });
   });
 });
 

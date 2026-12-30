@@ -1,6 +1,6 @@
 import { test, describe, beforeEach, afterEach } from "node:test";
 import { strict as assert } from "node:assert";
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -8,10 +8,10 @@ import {
   formatSettingsReportMarkdown,
   writeSettingsReportSummary,
   renderRepoSettingsDiffLines,
-  formatCountEntry,
   type SettingsReport,
   type RepoChanges,
 } from "../../../src/output/settings-report.js";
+import { formatCountEntry } from "../../../src/shared/count-format.js";
 import type { PropertyDiff } from "../../../src/settings/rulesets/diff-algorithm.js";
 
 describe("formatSettingsReportCLI", () => {
@@ -133,7 +133,6 @@ describe("formatSettingsReportCLI", () => {
 
     assert.ok(output.includes("org/repo1"), "should include first repo");
     assert.ok(output.includes("org/repo2"), "should include second repo");
-    // Verify blank line between repos (repo1 content, blank, repo2 header)
     const repo1Index = lines.findIndex((l) => l.includes("org/repo1"));
     const repo2Index = lines.findIndex((l) => l.includes("org/repo2"));
     assert.ok(
@@ -212,7 +211,6 @@ describe("formatSettingsReportCLI", () => {
     );
     assert.ok(output.includes("enforcement"), "should include properties");
     assert.ok(output.includes("active"), "should include property values");
-    // Verify "name" is NOT in tree output (it's in the header, not duplicated in tree)
     const treeLines = lines.filter((l) => l.includes("+ name:"));
     assert.equal(
       treeLines.length,
@@ -374,14 +372,12 @@ describe("formatSettingsReportCLI", () => {
     const diffLines: string[] = [];
     renderRepoSettingsDiffLines(report.repos[0], diffLines);
 
-    // Find the setting line and the ruleset line
     const settingIdx = diffLines.findIndex((l) =>
       l.includes("deleteBranchOnMerge")
     );
     const rulesetIdx = diffLines.findIndex((l) => l.includes("my-ruleset"));
     assert.ok(settingIdx >= 0, "should have setting line");
     assert.ok(rulesetIdx >= 0, "should have ruleset line");
-    // Blank line between settings and rulesets
     assert.equal(
       diffLines[settingIdx + 1],
       "",
@@ -415,7 +411,6 @@ describe("formatSettingsReportCLI", () => {
     const labelIdx = diffLines.findIndex((l) => l.includes("bug"));
     assert.ok(rulesetIdx >= 0, "should have ruleset line");
     assert.ok(labelIdx >= 0, "should have label line");
-    // Blank line between rulesets and labels
     assert.equal(
       diffLines[rulesetIdx + 1],
       "",
@@ -450,7 +445,6 @@ describe("formatSettingsReportCLI", () => {
     const rulesetBIdx = diffLines.findIndex((l) => l.includes("ruleset-b"));
     assert.ok(rulesetAIdx >= 0, "should have ruleset-a line");
     assert.ok(rulesetBIdx >= 0, "should have ruleset-b line");
-    // Blank line between rulesets
     assert.equal(
       diffLines[rulesetAIdx + 1],
       "",
@@ -538,12 +532,10 @@ describe("formatSettingsReportCLI", () => {
     const lines = formatSettingsReportCLI(report);
     const output = lines.join("\n");
 
-    // Should NOT contain JSON blob format
     assert.ok(
       !output.includes('{"type":"pull_request"'),
       "should NOT show rules as JSON blob"
     );
-    // Should contain broken down properties
     assert.ok(output.includes("type:"), "should show type property");
     assert.ok(
       output.includes("pull_request") || output.includes('"pull_request"'),
@@ -809,6 +801,101 @@ describe("formatSettingsReportCLI", () => {
 });
 
 describe("formatSettingsReportMarkdown", () => {
+  test("escapes newlines in label descriptions so they stay on one line", () => {
+    const report: SettingsReport = {
+      repos: [
+        {
+          repoName: "org/repo",
+          settings: [],
+          rulesets: [],
+          labels: [
+            {
+              name: "bug",
+              action: "create",
+              config: { color: "d73a4a", description: "a\n```" },
+            },
+          ],
+        },
+      ],
+      totals: {
+        settings: { create: 0, update: 0 },
+        rulesets: { create: 0, update: 0, delete: 0 },
+        labels: { create: 1, update: 0, delete: 0 },
+      },
+    };
+
+    const markdown = formatSettingsReportMarkdown(report, false);
+
+    assert.ok(markdown.includes('+   description: "a\\n```"\n'));
+  });
+
+  test("escapes newlines in label, ruleset, and array item text", () => {
+    const report: SettingsReport = {
+      repos: [
+        {
+          repoName: "org/repo",
+          settings: [],
+          rulesets: [
+            {
+              name: "r\n1",
+              action: "create",
+              config: {
+                target: "branch",
+                conditions: { refName: { include: ["a\nb"], exclude: [] } },
+              },
+            },
+          ],
+          labels: [
+            { name: "l\n1", action: "update", newName: "l\n2" },
+            { name: "l\n3", action: "delete" },
+          ],
+        },
+      ],
+      totals: {
+        settings: { create: 0, update: 0 },
+        rulesets: { create: 1, update: 0, delete: 0 },
+        labels: { create: 0, update: 1, delete: 1 },
+      },
+    };
+
+    const markdown = formatSettingsReportMarkdown(report, false);
+
+    assert.ok(markdown.includes('+ ruleset "r\\n1"'));
+    assert.ok(markdown.includes('include: ["a\\nb"]'));
+    assert.ok(markdown.includes('! label "l\\n1" \u2192 "l\\n2"'));
+    assert.ok(markdown.includes('- label "l\\n3"'));
+  });
+
+  test("escapes newlines in label property changes", () => {
+    const report: SettingsReport = {
+      repos: [
+        {
+          repoName: "org/repo",
+          settings: [],
+          rulesets: [],
+          labels: [
+            {
+              name: "bug",
+              action: "update",
+              propertyChanges: [
+                { property: "description", oldValue: "a\nb", newValue: "c\nd" },
+              ],
+            },
+          ],
+        },
+      ],
+      totals: {
+        settings: { create: 0, update: 0 },
+        rulesets: { create: 0, update: 0, delete: 0 },
+        labels: { create: 0, update: 1, delete: 0 },
+      },
+    };
+
+    const markdown = formatSettingsReportMarkdown(report, false);
+
+    assert.ok(markdown.includes('!   description: "a\\nb" \u2192 "c\\nd"\n'));
+  });
+
   test("includes dry run warning when dryRun=true", () => {
     const report: SettingsReport = {
       repos: [
@@ -1006,12 +1093,10 @@ describe("formatSettingsReportMarkdown", () => {
 
     const markdown = formatSettingsReportMarkdown(report, false);
 
-    // Should NOT contain JSON blob format
     assert.ok(
       !markdown.includes('{"type":"pull_request"'),
       "should NOT show rules as JSON blob"
     );
-    // Should contain broken down properties
     assert.ok(markdown.includes("type:"), "should show type property");
     assert.ok(
       markdown.includes("pull_request") || markdown.includes('"pull_request"'),
@@ -1308,15 +1393,15 @@ describe("formatSettingsReportMarkdown", () => {
 });
 
 describe("writeSettingsReportSummary", () => {
+  let tempDir: string;
   let tempFile: string;
   beforeEach(() => {
-    tempFile = join(tmpdir(), `settings-report-test-${Date.now()}.md`);
+    tempDir = mkdtempSync(join(tmpdir(), "settings-report-test-"));
+    tempFile = join(tempDir, "summary.md");
   });
 
   afterEach(() => {
-    if (existsSync(tempFile)) {
-      unlinkSync(tempFile);
-    }
+    rmSync(tempDir, { recursive: true, force: true });
   });
 
   test("writes markdown to summaryPath", () => {
@@ -1350,19 +1435,24 @@ describe("writeSettingsReportSummary", () => {
     assert.ok(content.includes("xfg Apply"));
   });
 
-  test("no-ops when summaryPath not set", () => {
-    const report: SettingsReport = {
-      repos: [],
-      totals: {
-        settings: { create: 0, update: 0 },
-        rulesets: { create: 0, update: 0, delete: 0 },
-        labels: { create: 0, update: 0, delete: 0 },
+  test("logs instead of throwing when the summary path is unusable", () => {
+    const debugMessages: string[] = [];
+
+    writeSettingsReportSummary(
+      {
+        repos: [],
+        totals: {
+          settings: { create: 0, update: 0 },
+          rulesets: { create: 0, update: 0, delete: 0 },
+          labels: { create: 0, update: 0, delete: 0 },
+        },
       },
-    };
+      false,
+      join(tempDir, "x".repeat(300)),
+      { debug: (msg: string) => debugMessages.push(msg) }
+    );
 
-    writeSettingsReportSummary(report, false, undefined);
-
-    assert.ok(!existsSync(tempFile));
+    assert.equal(debugMessages.length, 1);
   });
 });
 
@@ -1542,7 +1632,6 @@ describe("formatSettingsReportCLI variables", () => {
     const variableIdx = diffLines.findIndex((l) => l.includes("NODE_ENV"));
     assert.ok(labelIdx >= 0, "should have label line");
     assert.ok(variableIdx >= 0, "should have variable line");
-    // Blank line between labels and variables
     assert.equal(
       diffLines[variableIdx - 1],
       "",
@@ -1723,6 +1812,74 @@ describe("formatSettingsReportMarkdown variables", () => {
   });
 });
 
+describe("secrets in settings report", () => {
+  const emptyTotals: SettingsReport["totals"] = {
+    settings: { create: 0, update: 0 },
+    rulesets: { create: 0, update: 0, delete: 0 },
+    labels: { create: 0, update: 0, delete: 0 },
+    variables: { create: 0, update: 0, delete: 0 },
+  };
+
+  test("separates secrets from the variables above them with a blank line", () => {
+    const diffLines: string[] = [];
+    renderRepoSettingsDiffLines(
+      {
+        repoName: "org/repo",
+        settings: [],
+        rulesets: [],
+        labels: [],
+        variables: [{ name: "NODE_ENV", action: "delete" }],
+        secrets: [{ name: "API_KEY", action: "create" }],
+      },
+      diffLines
+    );
+
+    assert.deepEqual(diffLines, [
+      '- variable "NODE_ENV"',
+      "",
+      '+ secret "API_KEY"',
+    ]);
+  });
+
+  test("markdown omits repos without changes and keeps repos with only secrets", () => {
+    const markdown = formatSettingsReportMarkdown(
+      {
+        repos: [
+          {
+            repoName: "org/unchanged",
+            settings: [],
+            rulesets: [],
+            labels: [],
+            secrets: [],
+          },
+          {
+            repoName: "org/with-secret",
+            settings: [],
+            rulesets: [],
+            labels: [],
+            secrets: [{ name: "API_KEY", action: "update" }],
+          },
+        ],
+        totals: {
+          ...emptyTotals,
+          secrets: { create: 0, update: 1, delete: 0 },
+        },
+      },
+      true
+    );
+
+    const headings = markdown
+      .split("\n")
+      .filter((line) => line.startsWith("### "));
+    assert.deepEqual(headings, ["### org/with-secret"]);
+    assert.ok(
+      markdown.includes('! secret "API_KEY" (update, value write-only)'),
+      markdown
+    );
+    assert.ok(markdown.includes("**Plan: 1 secret (1 to update)**"), markdown);
+  });
+});
+
 describe("renderRepoSettingsDiffLines bypass_actors [object Object] regression", () => {
   test("renders bypass_actor objects fully instead of [object Object]", () => {
     const propertyDiffs: PropertyDiff[] = [
@@ -1754,12 +1911,10 @@ describe("renderRepoSettingsDiffLines bypass_actors [object Object] regression",
     renderRepoSettingsDiffLines(repo, diffLines);
 
     const output = diffLines.join("\n");
-    // Must never contain [object Object]
     assert.ok(
       !output.includes("[object Object]"),
       `Diff output contains [object Object]: ${output}`
     );
-    // Should contain the actual property values
     assert.ok(output.includes("2719952"), `Missing actor_id in: ${output}`);
     assert.ok(
       output.includes("Integration"),
@@ -1889,5 +2044,171 @@ describe("formatCountEntry", () => {
       { label: "to delete", value: 3 },
     ]);
     assert.equal(result, "6 variables (1 to create, 2 to update, 3 to delete)");
+  });
+});
+
+describe("formatSettingsReportCLI collaborators", () => {
+  test("renders invites and removals", () => {
+    const report: SettingsReport = {
+      repos: [
+        {
+          repoName: "me/repo",
+          settings: [],
+          rulesets: [],
+          labels: [],
+          collaborators: [
+            { name: "bot", action: "create" },
+            { name: "old", action: "delete" },
+          ],
+        },
+      ],
+      totals: {
+        settings: { create: 0, update: 0 },
+        rulesets: { create: 0, update: 0, delete: 0 },
+        labels: { create: 0, update: 0, delete: 0 },
+        collaborators: { create: 1, update: 0, delete: 1 },
+      },
+    };
+
+    const output = formatSettingsReportCLI(report).join("\n");
+
+    assert.ok(output.includes('+ collaborator "bot"'), output);
+    assert.ok(output.includes('- collaborator "old"'), output);
+    assert.ok(output.includes("2 collaborators"), output);
+  });
+});
+
+describe("renderRepoSettingsDiffLines collaborators", () => {
+  test("separates collaborators from earlier sections with a blank line", () => {
+    const lines: string[] = [];
+    renderRepoSettingsDiffLines(
+      {
+        repoName: "me/repo",
+        settings: [],
+        rulesets: [],
+        labels: [],
+        variables: [{ name: "A", action: "create", newValue: "1" }],
+        collaborators: [{ name: "bot", action: "create" }],
+      },
+      lines
+    );
+
+    const i = lines.indexOf('+ collaborator "bot"');
+    assert.ok(i > 0, lines.join("\n"));
+    assert.equal(lines[i - 1], "");
+  });
+});
+
+describe("renderRepoSettingsDiffLines environments", () => {
+  const repo = (overrides: Partial<RepoChanges>): RepoChanges => ({
+    repoName: "me/repo",
+    settings: [],
+    rulesets: [],
+    labels: [],
+    ...overrides,
+  });
+
+  test("renders created and updated environments", () => {
+    const lines: string[] = [];
+    renderRepoSettingsDiffLines(
+      repo({
+        environments: [
+          {
+            name: "release",
+            action: "create",
+            desiredKind: "custom",
+            addedPatterns: [{ type: "branch", name: "main" }],
+            removedPatterns: [],
+          },
+          {
+            name: "prod",
+            action: "update",
+            currentKind: "all",
+            desiredKind: "protected",
+            addedPatterns: [],
+            removedPatterns: [],
+          },
+        ],
+      }),
+      lines
+    );
+    assert.deepEqual(lines, [
+      '+ environment "release"',
+      "+   deployment branches: custom",
+      '+   branch "main"',
+      '! environment "prod"',
+      "!   deployment branches: all → protected",
+    ]);
+  });
+
+  test("renders deleted environments and deleted patterns with -", () => {
+    const lines: string[] = [];
+    renderRepoSettingsDiffLines(
+      repo({
+        environments: [
+          {
+            name: "release",
+            action: "update",
+            desiredKind: "custom",
+            addedPatterns: [{ type: "tag", name: "v*" }],
+            removedPatterns: [{ type: "tag", name: "v*.*.*" }],
+          },
+          { name: "npm", action: "delete" },
+        ],
+      }),
+      lines
+    );
+    assert.deepEqual(lines, [
+      '! environment "release"',
+      '+   tag "v*"',
+      '-   tag "v*.*.*"',
+      '- environment "npm"',
+    ]);
+  });
+
+  test("tags environment secrets with their environment", () => {
+    const lines: string[] = [];
+    renderRepoSettingsDiffLines(
+      repo({
+        secrets: [
+          { name: "A", action: "create", environment: "release" },
+          { name: "B", action: "update", environment: "release" },
+        ],
+      }),
+      lines
+    );
+    assert.deepEqual(lines, [
+      '+ secret "A" (environment "release")',
+      '! secret "B" (environment "release", update, value write-only)',
+    ]);
+  });
+
+  test("counts environments in the summary", () => {
+    const output = formatSettingsReportCLI({
+      repos: [
+        repo({
+          environments: [
+            {
+              name: "release",
+              action: "create",
+              desiredKind: "all",
+              addedPatterns: [],
+              removedPatterns: [],
+            },
+            { name: "npm", action: "delete" },
+          ],
+        }),
+      ],
+      totals: {
+        settings: { create: 0, update: 0 },
+        rulesets: { create: 0, update: 0, delete: 0 },
+        labels: { create: 0, update: 0, delete: 0 },
+        environments: { create: 1, update: 0, delete: 1 },
+      },
+    }).join("\n");
+    assert.ok(
+      output.includes("2 environments (1 to create, 1 to delete)"),
+      output
+    );
   });
 });

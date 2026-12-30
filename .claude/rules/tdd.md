@@ -1,32 +1,20 @@
 # Red-Green TDD
 
-When writing tests and implementing features, follow the red-green-refactor cycle:
+When writing tests and implementing features, follow the red-green-refactor cycle, one behavior at a time:
 
-| Phase        | Action                                   |
-| ------------ | ---------------------------------------- |
-| **Red**      | Write a failing test first               |
-| **Green**    | Write minimal code to make the test pass |
-| **Refactor** | Clean up code while keeping tests green  |
+1. **Red** - Write a test that defines the expected behavior, run it, and confirm it fails (or doesn't compile).
+2. **Green** - Write just enough code to make it pass; add no untested features.
+3. **Refactor** - Clean up duplication, naming, and structure, re-running the tests after each change.
 
-## Workflow
+This applies to code that has a test runner. Declarative config with no test harness (manifests, plain Terraform) is exempt; its linters and validators cover it. Values with no behavior of their own need no test even where a runner exists: a version, a name, a description. Don't repeat a check a linter or schema already runs.
 
-1. **Red** - Write a test that fails (or doesn't compile)
+Outside these exemptions, never write production code without a failing test. If tests pass and you haven't written test code, you skipped the red phase.
 
-   - Define the expected behavior before implementation
-   - Run the test to confirm it fails
+## What a test checks
 
-2. **Green** - Make it pass with minimal code
+Before writing a test, name the bug it catches. "Someone changed this line on purpose" is not a bug: skip that test.
 
-   - Write just enough code to pass the test
-   - Avoid over-engineering or adding untested features
-
-3. **Refactor** - Improve the code
-
-   - Clean up duplication, naming, structure
-   - Run tests after each change to ensure they still pass
-
-## Key Principles
-
-- Never write production code without a failing test
-- One test at a time - don't batch multiple behaviors
-- If tests pass and you haven't written test code, you're skipping the red phase
+- Test behavior, or an invariant that hurts when broken (a token's scope, a job's order, two pins that must match), not the file's current text.
+- Never assert a value a bot updates (versions, digests, action SHAs and their tag comments). Check its shape, or compare it to the pin it must equal.
+- Assert only the fields the invariant needs, not a copy of the whole config block.
+- Prove the test can catch its bug: break the code, not the test, watch it fail, then restore the code.

@@ -1,6 +1,19 @@
-import { test, describe, before, after, beforeEach } from "node:test";
+import {
+  test as nodeTest,
+  describe,
+  before,
+  after,
+  beforeEach,
+} from "node:test";
 import { strict as assert } from "node:assert";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,11 +21,13 @@ import {
   execWithRetry,
   projectRoot,
   generateRepoName,
+  inShard,
   createRepo,
   deleteRepo,
   writeConfig,
   resetTestRepo,
   waitForFileVisible as waitForFileVisibleBase,
+  waitForFileDeleted,
   waitForPrVisible,
   withTestRetry,
 } from "./test-helpers.js";
@@ -24,6 +39,13 @@ const BRANCH_NAME = "chore/sync-my-config";
 let repoName: string;
 let testRepo: string;
 let tmpDir: string;
+
+// CI splits this file across jobs; skipped tests also skip their beforeEach reset
+let testIndex = 0;
+function test(name: string, fn: () => Promise<void>): void {
+  const runHere = inShard(testIndex++, process.env.XFG_TEST_SHARD);
+  nodeTest(name, { skip: !runHere && "runs in another shard" }, fn);
+}
 
 async function waitForFileVisible(filePath: string): Promise<string> {
   return waitForFileVisibleBase(testRepo, filePath);
@@ -44,7 +66,7 @@ describe("GitHub Integration Test", () => {
   });
 
   beforeEach(async () => {
-    await resetTestRepo(testRepo, { deleteLabels: true });
+    await resetTestRepo(testRepo);
   });
 
   test("sync creates a PR in the test repository", async () => {
@@ -96,7 +118,6 @@ repos:
         assert.equal(json.prop1, "main");
         assert.equal(json.baseOnly, "inherited-from-root");
         assert.equal(json.addedByOverlay, true);
-        // Assert properties specifically introduced by the service-config group layer
         assert.equal(json.prop2.prop3, "MyService");
         assert.deepEqual(json.prop4.prop5, [
           { prop6: "platform" },
@@ -148,22 +169,20 @@ repos:
       cwd: projectRoot,
     });
 
-    const prAfter = await waitForPrVisible(testRepo, BRANCH_NAME, "number");
-    assert.ok(prAfter.number);
-
     await withTestRetry(
       async () => {
-        try {
-          const oldPRState = await exec(
-            `gh pr view ${prNumberBefore} --repo ${testRepo} --json state --jq '.state'`
-          );
-          assert.equal(oldPRState, "CLOSED");
-        } catch {
-          /* deleted or closed */
-        }
+        const prNumberAfter = await execWithRetry(
+          `gh pr list --repo ${testRepo} --head ${BRANCH_NAME} --json number --jq '.[0].number // empty'`
+        );
+        assert.ok(prNumberAfter);
+        assert.notEqual(Number(prNumberAfter), prNumberBefore);
+        const oldPRState = await execWithRetry(
+          `gh pr view ${prNumberBefore} --repo ${testRepo} --json state --jq '.state'`
+        );
+        assert.equal(oldPRState, "CLOSED");
       },
       {
-        description: "verify old PR is closed after re-sync",
+        description: "verify old PR closed and fresh PR created after re-sync",
         retries: 5,
         baseDelayMs: 3000,
       }
@@ -197,6 +216,72 @@ repos:
       cwd: projectRoot,
     });
     assert.ok(output.includes("createOnly") || output.includes("skip"));
+
+    const mainContent = await waitForFileVisible(createOnlyFile);
+    const json = JSON.parse(mainContent);
+    assert.equal(json.existing, true);
+    assert.equal(json.newContent, undefined);
+
+    const prCount = await execWithRetry(
+      `gh pr list --repo ${testRepo} --head chore/sync-createonly-test --state all --json number --jq 'length'`
+    );
+    assert.equal(prCount, "0");
+  });
+
+  test("dry-run --render-dir writes planned files without touching the repo", async () => {
+    const existingFile = "render-existing.json";
+    const existingBase64 = Buffer.from('{"existing": true}\n').toString(
+      "base64"
+    );
+    await execWithRetry(
+      `gh api --method PUT repos/${testRepo}/contents/${existingFile} -f message="setup" -f content="${existingBase64}"`
+    );
+
+    const configPath = writeConfig(
+      tmpDir,
+      `id: integration-test-render-github
+files:
+  ${existingFile}:
+    createOnly: true
+    content:
+      existing: false
+  render-new.json:
+    content:
+      rendered: true
+  render-run.sh:
+    content: "#!/bin/sh"
+repos:
+  - git: https://github.com/${testRepo}.git
+`
+    );
+    const renderDir = join(tmpDir, `render-${Date.now()}`);
+
+    await exec(
+      `node dist/cli.js sync --config ${configPath} --dry-run --render-dir ${renderDir}`,
+      { cwd: projectRoot }
+    );
+
+    const repoDir = join(renderDir, testRepo);
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(repoDir, "render-new.json"), "utf-8")),
+      { rendered: true }
+    );
+    assert.equal(statSync(join(repoDir, "render-run.sh")).mode & 0o777, 0o700);
+    assert.equal(existsSync(join(repoDir, existingFile)), false);
+
+    const index = JSON.parse(
+      readFileSync(join(renderDir, "render.json"), "utf-8")
+    );
+    const files: string[] = index.repos[testRepo].files;
+    assert.ok(files.includes("render-new.json"));
+    assert.ok(files.includes("render-run.sh"));
+    assert.ok(!files.includes(existingFile));
+    assert.deepEqual(index.repos[testRepo].deleted, []);
+
+    const prCount = await execWithRetry(
+      `gh pr list --repo ${testRepo} --json number --jq 'length'`
+    );
+    assert.equal(prCount, "0");
   });
 
   test("PR title only includes files that actually changed (issue #90)", async () => {
@@ -288,7 +373,6 @@ repos:
         );
         const json = JSON.parse(fileContent);
 
-        // Dynamic assertions using ephemeral repo name
         assert.equal(json.repoName, repoName);
         assert.equal(json.repoOwner, OWNER);
         assert.equal(json.repoFullName, testRepo);
@@ -350,6 +434,11 @@ repos:
     const fileContent = await waitForFileVisible(directFile);
     const json = JSON.parse(fileContent);
     assert.equal(json.directMode, true);
+
+    const prCount = await execWithRetry(
+      `gh pr list --repo ${testRepo} --head chore/sync-direct-test-config --state all --json number --jq 'length'`
+    );
+    assert.equal(prCount, "0");
   });
 
   test("deleteOrphaned removes files when removed from config", async () => {
@@ -428,23 +517,7 @@ prOptions:
       cwd: projectRoot,
     });
 
-    await withTestRetry(
-      async () => {
-        try {
-          await exec(
-            `gh api repos/${testRepo}/contents/${orphanFile} --jq '.sha'`
-          );
-          assert.fail("orphan-test.json should have been deleted");
-        } catch {
-          /* correctly deleted */
-        }
-      },
-      {
-        description: "verify orphan file deleted after second sync",
-        retries: 5,
-        baseDelayMs: 3000,
-      }
-    );
+    await waitForFileDeleted(testRepo, orphanFile);
   });
 
   test("handles divergent branch when existing PR is present (issue #183)", async () => {
@@ -475,7 +548,6 @@ repos:
     const pr1 = await waitForPrVisible(testRepo, testBranch, "number");
     assert.ok(pr1.number);
 
-    // Advance main
     const mainSha = await execWithRetry(
       `gh api repos/${testRepo}/contents/${divergentFile} --jq '.sha'`
     );
@@ -489,11 +561,27 @@ repos:
 
     const pr2 = await waitForPrVisible(testRepo, testBranch, "number");
     assert.ok(pr2.number);
-    // Verify sync produced output (check mark or repo reference)
     const url = new URL(`https://github.com/${testRepo}`);
     assert.ok(
       output2.includes("\u2713") ||
         output2.includes(url.hostname + url.pathname)
+    );
+
+    await withTestRetry(
+      async () => {
+        const fileContent = await execWithRetry(
+          `gh api repos/${testRepo}/contents/${divergentFile}?ref=${testBranch} --jq '.content' | base64 -d`
+        );
+        const json = JSON.parse(fileContent);
+        assert.equal(json.version, 3);
+        assert.equal(json.syncedByXfg, true);
+        assert.equal(json.advancedOnMain, undefined);
+      },
+      {
+        description: "verify divergent re-sync file content on PR branch",
+        retries: 5,
+        baseDelayMs: 3000,
+      }
     );
   });
 
@@ -510,8 +598,13 @@ repos:
 
     const branchContent =
       JSON.stringify({ orphanBranchVersion: 1 }, null, 2) + "\n";
-    await execWithRetry(
-      `gh api --method PUT repos/${testRepo}/contents/${orphanBranchFile} -f message="setup" -f content="${Buffer.from(branchContent).toString("base64")}" -f branch="${testBranch}"`
+    // Plain exec: execWithRetry treats the 404/422 of a not-yet-visible branch as permanent
+    await withTestRetry(
+      () =>
+        exec(
+          `gh api --method PUT repos/${testRepo}/contents/${orphanBranchFile} -f message="setup" -f content="${Buffer.from(branchContent).toString("base64")}" -f branch="${testBranch}"`
+        ),
+      { description: "create file on freshly created branch" }
     );
 
     const prCheck = await execWithRetry(
@@ -673,10 +766,10 @@ repos:
     const prLabelsBranch = "chore/sync-pr-labels-test";
 
     await execWithRetry(
-      `gh api --method POST repos/${testRepo}/labels -f name="bug" -f color="ededed"`
+      `gh label create bug --color ededed --force --repo ${testRepo}`
     );
     await execWithRetry(
-      `gh api --method POST repos/${testRepo}/labels -f name="enhancement" -f color="ededed"`
+      `gh label create enhancement --color ededed --force --repo ${testRepo}`
     );
 
     const configPath = writeConfig(
@@ -716,7 +809,7 @@ repos:
     const prLabelsOverrideBranch = "chore/sync-pr-labels-override-test";
 
     await execWithRetry(
-      `gh api --method POST repos/${testRepo}/labels -f name="documentation" -f color="ededed"`
+      `gh label create documentation --color ededed --force --repo ${testRepo}`
     );
 
     const configPath = writeConfig(

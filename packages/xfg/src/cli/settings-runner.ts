@@ -4,14 +4,32 @@ import type { ISettingsProcessor } from "../settings/index.js";
 import type { BaseProcessorOptions } from "../settings/base-processor.js";
 import type { Logger } from "../shared/logger.js";
 import { toErrorMessage } from "../shared/type-guards.js";
-import type { SettingsResult, ApplyRepoSettingsContext } from "./types.js";
+import type {
+  SettingsResult,
+  ApplyRepoSettingsContext,
+  SettingsKind,
+} from "./types.js";
 import type { ResultsCollector } from "./results-collector.js";
 import type { ProcessorResults } from "./settings-report-builder.js";
 
 interface SettingsDescriptor {
-  key: "rulesets" | "labels" | "repo" | "codeScanning" | "variables";
+  key: SettingsKind;
   label: string;
   run: () => Promise<SettingsResult>;
+}
+
+function logWarnings(logger: Logger, warnings: string[] | undefined): void {
+  for (const warning of warnings ?? []) {
+    logger.warn(warning);
+  }
+}
+
+function logPlanLines(logger: Logger, header: string, lines: string[]): void {
+  logger.info("");
+  logger.info(header);
+  for (const line of lines) {
+    logger.info(line);
+  }
 }
 
 function logSettingsResult(
@@ -22,19 +40,14 @@ function logSettingsResult(
   repoName: string,
   settingsCollector: ResultsCollector
 ): void {
-  if (result.planOutput?.lines?.length) {
-    logger.info("");
-    logger.info(`${repoName} - ${label}:`);
-    for (const line of result.planOutput.lines) {
-      logger.info(line);
-    }
-    if (result.warnings?.length) {
-      for (const warning of result.warnings) {
-        logger.warn(warning);
-      }
-    }
+  const planLines = result.planOutput?.lines;
+  if (planLines?.length) {
+    logPlanLines(logger, `${repoName} - ${label}:`, planLines);
   } else if (!result.skipped && result.success) {
     logger.success(repoNumber, repoName, `${label}: ${result.message}`);
+  }
+  if (planLines?.length || result.skipped || result.success) {
+    logWarnings(logger, result.warnings);
   }
   if (!result.success && !result.skipped) {
     logger.error(repoNumber, repoName, `${label}: ${result.message}`);
@@ -136,6 +149,22 @@ function buildSettingsDescriptors(
         ),
     },
     {
+      key: "actions" as const,
+      label: "Actions",
+      run: () =>
+        runAndStoreResult(
+          factories.actions,
+          repoConfig,
+          repoInfo,
+          sharedOpts,
+          repoName,
+          settingsCollector,
+          (e, r) => {
+            e.actionsResult = r;
+          }
+        ),
+    },
+    {
       key: "variables" as const,
       label: "Variables",
       run: () =>
@@ -148,6 +177,38 @@ function buildSettingsDescriptors(
           settingsCollector,
           (e, r) => {
             e.variablesResult = r;
+          }
+        ),
+    },
+    {
+      key: "collaborators" as const,
+      label: "Collaborators",
+      run: () =>
+        runAndStoreResult(
+          factories.collaborators,
+          repoConfig,
+          repoInfo,
+          sharedOpts,
+          repoName,
+          settingsCollector,
+          (e, r) => {
+            e.collaboratorsResult = r;
+          }
+        ),
+    },
+    {
+      key: "environments" as const,
+      label: "Environments",
+      run: () =>
+        runAndStoreResult(
+          factories.environments,
+          repoConfig,
+          repoInfo,
+          sharedOpts,
+          repoName,
+          settingsCollector,
+          (e, r) => {
+            e.environmentsResult = r;
           }
         ),
     },

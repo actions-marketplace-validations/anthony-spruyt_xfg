@@ -3,6 +3,7 @@ import { strict as assert } from "node:assert";
 import {
   createCommitStrategy,
   createTokenManager,
+  createTokenManagerFromEnv,
 } from "../../../src/vcs/commit-strategy-selector.js";
 import { GitCommitStrategy } from "../../../src/vcs/git-commit-strategy.js";
 import { FileModeFixupCommitStrategy } from "../../../src/vcs/file-mode-fixup-commit-strategy.js";
@@ -24,7 +25,60 @@ describe("createTokenManager", () => {
   test("returns token manager when credentials provided", () => {
     const manager = createTokenManager({
       clientId: "12345",
-      privateKey: "-----BEGIN RSA PRIVATE KEY-----",
+      privateKey: "test-private-key",
+    });
+
+    assert.ok(manager !== null, "Should return a token manager");
+  });
+});
+
+describe("createTokenManagerFromEnv", () => {
+  test("returns null unless both app env vars are set", () => {
+    assert.equal(createTokenManagerFromEnv({}), null);
+    assert.equal(
+      createTokenManagerFromEnv({ XFG_GITHUB_CLIENT_ID: "12345" }),
+      null
+    );
+    assert.equal(
+      createTokenManagerFromEnv({ XFG_GITHUB_APP_PRIVATE_KEY: "key" }),
+      null
+    );
+  });
+
+  test("refuses a GHES host that XFG_ALLOWED_GITHUB_HOSTS does not list", async () => {
+    const manager = createTokenManagerFromEnv({
+      XFG_GITHUB_CLIENT_ID: "12345",
+      XFG_GITHUB_APP_PRIVATE_KEY: "test-private-key",
+    });
+    await assert.rejects(
+      () =>
+        manager!.getTokenForRepo({
+          type: "github",
+          gitUrl: "https://ghe.corp/o/r.git",
+          owner: "o",
+          repo: "r",
+          host: "ghe.corp",
+        }),
+      /not in XFG_ALLOWED_GITHUB_HOSTS/
+    );
+  });
+
+  test("rejects an invalid XFG_ALLOWED_GITHUB_HOSTS entry", () => {
+    assert.throws(
+      () =>
+        createTokenManagerFromEnv({
+          XFG_GITHUB_CLIENT_ID: "12345",
+          XFG_GITHUB_APP_PRIVATE_KEY: "test-private-key",
+          XFG_ALLOWED_GITHUB_HOSTS: "user@ghe.corp",
+        }),
+      /XFG_ALLOWED_GITHUB_HOSTS/
+    );
+  });
+
+  test("returns token manager when both app env vars are set", () => {
+    const manager = createTokenManagerFromEnv({
+      XFG_GITHUB_CLIENT_ID: "12345",
+      XFG_GITHUB_APP_PRIVATE_KEY: "test-private-key",
     });
 
     assert.ok(manager !== null, "Should return a token manager");
@@ -91,19 +145,6 @@ describe("createCommitStrategy", () => {
     assert.ok(
       strategy instanceof GitCommitStrategy,
       "Should return GitCommitStrategy for GitLab regardless of app credentials"
-    );
-  });
-
-  test("accepts optional executor parameter", () => {
-    const mockExecutor = {
-      exec: async () => "",
-    };
-
-    const strategy = createCommitStrategy(githubRepoInfo, mockExecutor);
-
-    assert.ok(
-      strategy instanceof GitCommitStrategy,
-      "Should create strategy with custom executor"
     );
   });
 });

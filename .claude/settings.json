@@ -2,18 +2,20 @@
   "$schema": "https://json.schemastore.org/claude-code-settings.json",
   "respectGitignore": true,
   "cleanupPeriodDays": 20,
+  "autoCompactWindow": 233000,
   "env": {
     "ANTHROPIC_API_KEY": "",
     "API_TIMEOUT_MS": "30000000",
     "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
     "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
     "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
-    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+    "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "0",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1",
     "CLAUDE_CODE_ENABLE_AWAY_SUMMARY": "0",
     "CLAUDE_CODE_ENABLE_BACKGROUND_PLUGIN_REFRESH": "0",
     "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
+    "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000",
     "CLAUDE_CODE_MAX_RETRIES": "100",
     "CLAUDE_CODE_SYNC_PLUGIN_INSTALL": "1",
     "CLAUDE_CODE_SYNC_PLUGIN_INSTALL_TIMEOUT_MS": "120000",
@@ -23,7 +25,6 @@
     "commit": "",
     "pr": ""
   },
-  "includeCoAuthoredBy": false,
   "permissions": {
     "deny": [
       "Read(./**/*id_rsa*)",
@@ -64,18 +65,53 @@
       "Read(~/.gnupg/*)",
       "Read(~/.gnupg/**/*)",
       "Read(~/.password-store/*)",
-      "Read(~/.password-store/**/*)"
-    ],
-    "defaultMode": "bypassPermissions"
+      "Read(~/.password-store/**/*)",
+      "Read(~/.claude/.credentials.json)",
+      "Read(~/.secrets/**)",
+      "AskUserQuestion"
+    ]
   },
   "hooks": {
-    "PostToolUse": [
+    "SessionStart": [
       {
-        "matcher": "Edit|Write|NotebookEdit",
+        "matcher": "startup|resume|clear|compact|fork",
         "hooks": [
           {
             "type": "command",
-            "command": "file_path=$(jq -r '.tool_input.file_path // .tool_input.notebook_path' < /dev/stdin); case \"$file_path\" in *.md) mdformat \"$file_path\" 2>/dev/null || true ;; *) npx prettier --write \"$file_path\" 2>/dev/null || true ;; esac"
+            "command": "[ ! -f \"$CLAUDE_PROJECT_DIR/.claude/restore-shell-tools.sh\" ] || bash \"$CLAUDE_PROJECT_DIR/.claude/restore-shell-tools.sh\""
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$CLAUDE_PROJECT_DIR/.claude/pull-default-branch.sh\" ] || bash \"$CLAUDE_PROJECT_DIR/.claude/pull-default-branch.sh\"",
+            "async": true
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$CLAUDE_PROJECT_DIR/.claude/pull-default-branch.sh\" ] || bash \"$CLAUDE_PROJECT_DIR/.claude/pull-default-branch.sh\"",
+            "async": true
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$CLAUDE_PROJECT_DIR/.claude/xfg-managed.sh\" ] || bash \"$CLAUDE_PROJECT_DIR/.claude/xfg-managed.sh\" hook"
           }
         ]
       }
@@ -89,7 +125,6 @@
     "hookify-plus@aspruyt-plugins": true,
     "security-hooks@aspruyt-plugins": true,
     "best-practices@aspruyt-plugins": true,
-    "superpowers@claude-plugins-official": false,
     "context7@claude-plugins-official": false,
     "claude-code-setup@claude-plugins-official": false,
     "claude-md-management@claude-plugins-official": false,
@@ -97,7 +132,8 @@
     "feature-dev@claude-plugins-official": false,
     "hookify@claude-plugins-official": false,
     "plugin-dev@claude-plugins-official": false,
-    "security-guidance@claude-plugins-official": false
+    "security-guidance@claude-plugins-official": false,
+    "agent-kit@aspruyt-plugins": true
   },
   "extraKnownMarketplaces": {
     "aspruyt-plugins": {
@@ -112,7 +148,7 @@
   "viewMode": "default",
   "feedbackSurveyRate": 0,
   "alwaysThinkingEnabled": true,
-  "effortLevel": "high",
+  "effortLevel": "xhigh",
   "fastMode": false,
   "showClearContextOnPlanAccept": true,
   "autoUpdatesChannel": "latest",

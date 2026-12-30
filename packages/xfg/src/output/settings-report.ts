@@ -1,8 +1,27 @@
 import chalk from "chalk";
-import type { PropertyDiff, ActiveAction } from "../settings/index.js";
+import type {
+  PropertyDiff,
+  ActiveAction,
+  SecretsPlanEntry,
+  EnvironmentsPlanEntry,
+} from "../settings/index.js";
+import { formatSecretLabel } from "../settings/secrets/formatter.js";
+import {
+  formatPatternLabel,
+  formatPolicyLine,
+} from "../settings/environments/formatter.js";
 import type { Ruleset, Label } from "../config/index.js";
-import { writeGitHubStepSummary } from "./github-summary.js";
-import { formatScalarValue } from "../shared/string-utils.js";
+import {
+  STEP_SUMMARY_MAX_BYTES,
+  writeGitHubStepSummary,
+} from "./github-summary.js";
+import { fitSummary, summaryHeader } from "./summary-budget.js";
+import type { DebugLog } from "../shared/logger.js";
+import { formatScalarValue, quoted } from "../shared/string-utils.js";
+import {
+  formatActionCountEntry,
+  type ActionTotals,
+} from "../shared/count-format.js";
 
 export interface SettingsReport {
   repos: RepoChanges[];
@@ -11,6 +30,9 @@ export interface SettingsReport {
     rulesets: { create: number; update: number; delete: number };
     labels: { create: number; update: number; delete: number };
     variables?: { create: number; update: number; delete: number };
+    secrets?: { create: number; update: number; delete: number };
+    collaborators?: { create: number; update: number; delete: number };
+    environments?: { create: number; update: number; delete: number };
   };
 }
 
@@ -25,7 +47,23 @@ export interface RepoChanges {
     oldValue?: string;
     newValue?: string;
   }[];
+  secrets?: SecretsPlanEntry[];
+  collaborators?: { name: string; action: "create" | "delete" }[];
+  environments?: EnvironmentsPlanEntry[];
   error?: string;
+}
+
+export function hasRepoSettingsChanges(repo: RepoChanges): boolean {
+  return (
+    repo.settings.length > 0 ||
+    repo.rulesets.length > 0 ||
+    repo.labels.length > 0 ||
+    (repo.variables ?? []).length > 0 ||
+    (repo.secrets ?? []).length > 0 ||
+    (repo.collaborators ?? []).length > 0 ||
+    (repo.environments ?? []).length > 0 ||
+    !!repo.error
+  );
 }
 
 export interface SettingChange {
@@ -54,11 +92,6 @@ export interface LabelChange {
   config?: Label;
 }
 
-/**
- * Shared recursive renderer for ruleset config objects.
- * The formatLine callback controls indentation style and coloring:
- *   formatLine(depth, text) → formatted line string
- */
 function renderRulesetConfig(
   config: Ruleset,
   startDepth: number,
@@ -82,7 +115,7 @@ function renderRulesetConfig(
         lines.push(
           formatLine(
             depth,
-            `+ ${key}: [${value.map((v) => (typeof v === "string" ? `"${v}"` : String(v))).join(", ")}]`
+            `+ ${key}: [${value.map(formatValuePlain).join(", ")}]`
           )
         );
       } else {
@@ -115,55 +148,41 @@ function renderRulesetConfig(
   return lines;
 }
 
-/**
- * Formats a summary entry like "3 files (1 to create, 2 to update)".
- * Returns null if total is 0.
- */
-export function formatCountEntry(
-  noun: string,
-  pluralNoun: string,
-  counts: { label: string; value: number }[]
-): string | null {
-  const total = counts.reduce((sum, c) => sum + c.value, 0);
-  if (total === 0) return null;
+const SETTINGS_CATEGORIES: {
+  noun: string;
+  plural: string;
+  totals: (t: SettingsReport["totals"]) => ActionTotals | undefined;
+}[] = [
+  { noun: "setting", plural: "settings", totals: (t) => t.settings },
+  { noun: "ruleset", plural: "rulesets", totals: (t) => t.rulesets },
+  { noun: "label", plural: "labels", totals: (t) => t.labels },
+  { noun: "variable", plural: "variables", totals: (t) => t.variables },
+  { noun: "secret", plural: "secrets", totals: (t) => t.secrets },
+  {
+    noun: "collaborator",
+    plural: "collaborators",
+    totals: (t) => t.collaborators,
+  },
+  {
+    noun: "environment",
+    plural: "environments",
+    totals: (t) => t.environments,
+  },
+];
 
-  const word = total === 1 ? noun : pluralNoun;
-  const actions = counts
-    .filter((c) => c.value > 0)
-    .map((c) => `${c.value} ${c.label}`);
-  return `${total} ${word} (${actions.join(", ")})`;
+export function formatSettingsCountEntries(
+  totals: SettingsReport["totals"],
+  dryRun: boolean
+): string[] {
+  return SETTINGS_CATEGORIES.flatMap(({ noun, plural, totals: pick }) => {
+    const t = pick(totals);
+    const entry = t && formatActionCountEntry(noun, plural, t, dryRun);
+    return entry ? [entry] : [];
+  });
 }
 
 function formatSettingsSummary(totals: SettingsReport["totals"]): string {
-  const parts: string[] = [];
-
-  const settingsEntry = formatCountEntry("setting", "settings", [
-    { label: "to create", value: totals.settings.create },
-    { label: "to update", value: totals.settings.update },
-  ]);
-  if (settingsEntry) parts.push(settingsEntry);
-
-  const rulesetsEntry = formatCountEntry("ruleset", "rulesets", [
-    { label: "to create", value: totals.rulesets.create },
-    { label: "to update", value: totals.rulesets.update },
-    { label: "to delete", value: totals.rulesets.delete },
-  ]);
-  if (rulesetsEntry) parts.push(rulesetsEntry);
-
-  const labelsEntry = formatCountEntry("label", "labels", [
-    { label: "to create", value: totals.labels.create },
-    { label: "to update", value: totals.labels.update },
-    { label: "to delete", value: totals.labels.delete },
-  ]);
-  if (labelsEntry) parts.push(labelsEntry);
-
-  const variablesEntry = formatCountEntry("variable", "variables", [
-    { label: "to create", value: totals.variables?.create ?? 0 },
-    { label: "to update", value: totals.variables?.update ?? 0 },
-    { label: "to delete", value: totals.variables?.delete ?? 0 },
-  ]);
-  if (variablesEntry) parts.push(variablesEntry);
-
+  const parts = formatSettingsCountEntries(totals, true);
   if (parts.length === 0) {
     return "No changes";
   }
@@ -184,15 +203,7 @@ export function formatSettingsReportCLI(report: SettingsReport): string[] {
   const lines: string[] = [];
 
   for (const repo of report.repos) {
-    if (
-      repo.settings.length === 0 &&
-      repo.rulesets.length === 0 &&
-      repo.labels.length === 0 &&
-      (repo.variables ?? []).length === 0 &&
-      !repo.error
-    ) {
-      continue;
-    }
+    if (!hasRepoSettingsChanges(repo)) continue;
 
     lines.push(chalk.yellow(`~ ${repo.repoName}`));
 
@@ -202,10 +213,9 @@ export function formatSettingsReportCLI(report: SettingsReport): string[] {
       lines.push(colorizeDiffLine(diffLine));
     }
 
-    lines.push(""); // Blank line between repos
+    lines.push("");
   }
 
-  // Summary
   lines.push(formatSettingsSummary(report.totals));
 
   return lines;
@@ -226,10 +236,27 @@ function formatRulesetConfigPlain(config: Ruleset): string[] {
   );
 }
 
-/**
- * Renders a single repo's settings/rulesets/labels changes as plain-text diff lines.
- * Shared between formatSettingsReportMarkdown and unified-summary's renderSettingsLines.
- */
+const DIFF_SIGN: Record<ActiveAction, string> = {
+  create: "+",
+  update: "!",
+  delete: "-",
+};
+
+function renderEnvironmentLines(entry: EnvironmentsPlanEntry): string[] {
+  const sign = DIFF_SIGN[entry.action];
+  const lines = [`${sign} environment ${quoted(entry.name)}`];
+  if (entry.action === "delete") return lines;
+  const policy = formatPolicyLine(entry);
+  if (policy) lines.push(`${sign}   ${policy}`);
+  for (const pattern of entry.addedPatterns) {
+    lines.push(`+   ${formatPatternLabel(pattern)}`);
+  }
+  for (const pattern of entry.removedPatterns) {
+    lines.push(`-   ${formatPatternLabel(pattern)}`);
+  }
+  return lines;
+}
+
 export function renderRepoSettingsDiffLines(
   repo: RepoChanges,
   diffLines: string[]
@@ -251,7 +278,6 @@ export function renderRepoSettingsDiffLines(
     }
   }
 
-  // Blank line before rulesets if there was content above
   if (repo.rulesets.length > 0 && diffLines.length > startLength) {
     diffLines.push("");
   }
@@ -259,16 +285,15 @@ export function renderRepoSettingsDiffLines(
   for (let i = 0; i < repo.rulesets.length; i++) {
     const ruleset = repo.rulesets[i];
 
-    // Blank line between rulesets
     if (i > 0) diffLines.push("");
 
     if (ruleset.action === "create") {
-      diffLines.push(`+ ruleset "${ruleset.name}"`);
+      diffLines.push(`+ ruleset ${quoted(ruleset.name)}`);
       if (ruleset.config) {
         diffLines.push(...formatRulesetConfigPlain(ruleset.config));
       }
     } else if (ruleset.action === "update") {
-      diffLines.push(`! ruleset "${ruleset.name}"`);
+      diffLines.push(`! ruleset ${quoted(ruleset.name)}`);
       if (ruleset.propertyDiffs && ruleset.propertyDiffs.length > 0) {
         for (const diff of ruleset.propertyDiffs) {
           const path = diff.path.join(".");
@@ -288,48 +313,52 @@ export function renderRepoSettingsDiffLines(
         }
       }
     } else if (ruleset.action === "delete") {
-      diffLines.push(`- ruleset "${ruleset.name}"`);
+      diffLines.push(`- ruleset ${quoted(ruleset.name)}`);
     }
   }
 
-  // Blank line before labels if there was content above
   if (repo.labels.length > 0 && diffLines.length > startLength) {
     diffLines.push("");
   }
 
   for (const label of repo.labels) {
     if (label.action === "create") {
-      diffLines.push(`+ label "${label.name}"`);
+      diffLines.push(`+ label ${quoted(label.name)}`);
       if (label.config) {
-        diffLines.push(`+   color: "${label.config.color}"`);
+        diffLines.push(`+   color: ${quoted(label.config.color)}`);
         if (label.config.description !== undefined) {
-          diffLines.push(`+   description: "${label.config.description}"`);
+          diffLines.push(
+            `+   description: ${quoted(label.config.description)}`
+          );
         }
       }
     } else if (label.action === "update") {
       if (label.newName) {
-        diffLines.push(`! label "${label.name}" \u2192 "${label.newName}"`);
+        diffLines.push(
+          `! label ${quoted(label.name)} \u2192 ${quoted(label.newName)}`
+        );
       } else {
-        diffLines.push(`! label "${label.name}"`);
+        diffLines.push(`! label ${quoted(label.name)}`);
       }
       if (label.propertyChanges) {
         for (const prop of label.propertyChanges) {
           if (prop.property === "new_name") continue;
           if (prop.oldValue !== undefined) {
             diffLines.push(
-              `!   ${prop.property}: "${prop.oldValue}" \u2192 "${prop.newValue}"`
+              `!   ${prop.property}: ${formatValuePlain(prop.oldValue)} \u2192 ${formatValuePlain(prop.newValue)}`
             );
           } else {
-            diffLines.push(`!   ${prop.property}: "${prop.newValue}"`);
+            diffLines.push(
+              `!   ${prop.property}: ${formatValuePlain(prop.newValue)}`
+            );
           }
         }
       }
     } else if (label.action === "delete") {
-      diffLines.push(`- label "${label.name}"`);
+      diffLines.push(`- label ${quoted(label.name)}`);
     }
   }
 
-  // Blank line before variables if there was content above
   if ((repo.variables ?? []).length > 0 && diffLines.length > startLength) {
     diffLines.push("");
   }
@@ -337,15 +366,41 @@ export function renderRepoSettingsDiffLines(
   for (const variable of repo.variables ?? []) {
     if (variable.action === "create") {
       diffLines.push(
-        `+ variable "${variable.name}": ${formatValuePlain(variable.newValue)}`
+        `+ variable ${quoted(variable.name)}: ${formatValuePlain(variable.newValue)}`
       );
     } else if (variable.action === "update") {
       diffLines.push(
-        `! variable "${variable.name}": ${formatValuePlain(variable.oldValue)} → ${formatValuePlain(variable.newValue)}`
+        `! variable ${quoted(variable.name)}: ${formatValuePlain(variable.oldValue)} → ${formatValuePlain(variable.newValue)}`
       );
     } else if (variable.action === "delete") {
-      diffLines.push(`- variable "${variable.name}"`);
+      diffLines.push(`- variable ${quoted(variable.name)}`);
     }
+  }
+
+  if ((repo.secrets ?? []).length > 0 && diffLines.length > startLength) {
+    diffLines.push("");
+  }
+
+  // Names only: secret values are write-only and must never reach output.
+  for (const secret of repo.secrets ?? []) {
+    diffLines.push(`${DIFF_SIGN[secret.action]} ${formatSecretLabel(secret)}`);
+  }
+
+  if ((repo.collaborators ?? []).length > 0 && diffLines.length > startLength) {
+    diffLines.push("");
+  }
+
+  for (const collaborator of repo.collaborators ?? []) {
+    const sign = collaborator.action === "create" ? "+" : "-";
+    diffLines.push(`${sign} collaborator ${quoted(collaborator.name)}`);
+  }
+
+  if ((repo.environments ?? []).length > 0 && diffLines.length > startLength) {
+    diffLines.push("");
+  }
+
+  for (const environment of repo.environments ?? []) {
+    diffLines.push(...renderEnvironmentLines(environment));
   }
 
   if (repo.error) {
@@ -355,59 +410,38 @@ export function renderRepoSettingsDiffLines(
 
 export function formatSettingsReportMarkdown(
   report: SettingsReport,
-  dryRun: boolean
+  dryRun: boolean,
+  maxBytes: number = STEP_SUMMARY_MAX_BYTES
 ): string {
-  const lines: string[] = [];
-
-  // Title
-  const title = dryRun ? "## xfg Plan" : "## xfg Apply";
-  lines.push(title);
-  lines.push("");
-
-  // Dry-run warning
-  if (dryRun) {
-    lines.push("> [!WARNING]");
-    lines.push("> This was a dry run — no changes were applied");
-    lines.push("");
-  }
-
-  // Per-repo sections: heading + diff block
-  for (const repo of report.repos) {
-    if (
-      repo.settings.length === 0 &&
-      repo.rulesets.length === 0 &&
-      repo.labels.length === 0 &&
-      (repo.variables ?? []).length === 0 &&
-      !repo.error
-    ) {
-      continue;
-    }
-
-    lines.push(`### ${repo.repoName}`);
-    lines.push("");
-
+  const blocks = report.repos.filter(hasRepoSettingsChanges).map((repo) => {
     const diffLines: string[] = [];
     renderRepoSettingsDiffLines(repo, diffLines);
+    return {
+      heading: `### ${repo.repoName}`,
+      diffLines,
+      repos: [repo.repoName],
+    };
+  });
 
-    if (diffLines.length > 0) {
-      lines.push("```diff");
-      lines.push(...diffLines);
-      lines.push("```");
-      lines.push("");
-    }
-  }
-
-  // Summary
-  lines.push(`**${formatSettingsSummary(report.totals)}**`);
-
-  return lines.join("\n");
+  return fitSummary(
+    {
+      header: summaryHeader(dryRun),
+      blocks,
+      footer: `**${formatSettingsSummary(report.totals)}**`,
+    },
+    maxBytes
+  );
 }
 
 export function writeSettingsReportSummary(
   report: SettingsReport,
   dryRun: boolean,
-  summaryPath: string | undefined
+  summaryPath: string | undefined,
+  log?: DebugLog
 ): void {
-  const markdown = formatSettingsReportMarkdown(report, dryRun);
-  writeGitHubStepSummary(markdown, summaryPath);
+  writeGitHubStepSummary(
+    (maxBytes) => formatSettingsReportMarkdown(report, dryRun, maxBytes),
+    summaryPath,
+    log
+  );
 }

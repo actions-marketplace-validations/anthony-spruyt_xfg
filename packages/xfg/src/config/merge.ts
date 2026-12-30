@@ -1,20 +1,16 @@
-/**
- * Deep merge utilities for JSON configuration objects.
- * Supports per-field array merge strategies via $arrayMerge + $values directives.
- */
-
 import { isPlainObject } from "../shared/type-guards.js";
+import { ValidationError } from "../shared/errors.js";
+import {
+  ARRAY_MERGE_STRATEGIES,
+  DIRECTIVE_KEYS,
+  isArrayMergeStrategy,
+  keyedItemsProblem,
+  type ArrayMergeStrategy,
+} from "./array-directive.js";
 
-/**
- * Candidate keys for matching array items by identity rather than index.
- * Order matters — first key found across all items wins.
- */
-export const MATCH_KEY_CANDIDATES = ["type", "actor_id"] as const;
+/** Order matters: the first key present in every item of both arrays wins. */
+export const MATCH_KEY_CANDIDATES = ["type", "actorId", "actor_id"] as const;
 
-/**
- * Finds a key that uniquely identifies items in both arrays.
- * Returns the first candidate key present in every item of both arrays, or undefined.
- */
 export function findMatchKey(
   base: unknown[],
   overlay: unknown[]
@@ -36,32 +32,126 @@ export function findMatchKey(
   return undefined;
 }
 
-/**
- * Keys reserved for xfg merge directives.
- * Only these are stripped during merge — standard $-prefixed keys
- * like $schema, $id, $ref, $generated are preserved.
- */
-const XFG_DIRECTIVES = new Set(["$arrayMerge", "$values"]);
-
-export type ArrayMergeStrategy = "replace" | "append" | "prepend" | "merge";
-
 type ArrayMergeHandler = (
   base: unknown[],
   overlay: unknown[],
-  ctx: MergeContext
+  ctx: MergeContext,
+  path: string
 ) => unknown[];
+
+function childPath(path: string, key: string): string {
+  return path ? `${path}.${key}` : key;
+}
+
+type ErrorContext = Pick<MergeContext, "location">;
+
+function mergeError(
+  ctx: ErrorContext,
+  path: string,
+  message: string
+): ValidationError {
+  const prefix = ctx.location ? `${ctx.location}: ` : "";
+  const pathPrefix = path ? `${path}: ` : "";
+  return new ValidationError(`${prefix}${pathPrefix}${message}`);
+}
+
+function describeValue(value: unknown): string {
+  if (value === undefined) return "none";
+  if (typeof value === "string") return `'${value}'`;
+  return JSON.stringify(value);
+}
+
+function readMatchBy(
+  directive: Record<string, unknown>,
+  ctx: ErrorContext,
+  path: string
+): string | undefined {
+  if (!("$matchBy" in directive)) return undefined;
+  const matchBy = directive.$matchBy;
+  if (typeof matchBy !== "string" || matchBy === "") {
+    throw mergeError(ctx, path, "$matchBy must be a non-empty string");
+  }
+  const strategy = directive.$arrayMerge;
+  if (strategy !== "merge") {
+    throw mergeError(
+      ctx,
+      path,
+      `$matchBy requires $arrayMerge: merge, got ${describeValue(strategy)}`
+    );
+  }
+  return matchBy;
+}
+
+function isDirectiveOnly(value: Record<string, unknown>): boolean {
+  const keys = Object.keys(value);
+  return keys.length > 0 && keys.every((k) => DIRECTIVE_KEYS.has(k));
+}
+
+/** An object of only directive keys must be a complete directive, or it would resolve to nothing. */
+function readDirective(
+  value: unknown,
+  ctx: ErrorContext,
+  path: string
+): string | undefined {
+  if (!isPlainObject(value)) return undefined;
+  const matchBy = readMatchBy(value, ctx, path);
+  if (!isDirectiveOnly(value)) return matchBy;
+  if (!isArrayMergeStrategy(value.$arrayMerge)) {
+    throw mergeError(
+      ctx,
+      path,
+      `$arrayMerge must be one of ${ARRAY_MERGE_STRATEGIES.join(", ")}, got ${describeValue(value.$arrayMerge)}`
+    );
+  }
+  if (!Array.isArray(value.$values)) {
+    throw mergeError(
+      ctx,
+      path,
+      `$values must be an array, got ${describeValue(value.$values)}`
+    );
+  }
+  return matchBy;
+}
+
+/** Mixed-key objects pass: their directive keys are stripped silently. */
+function assertNotDirective(
+  value: unknown,
+  ctx: ErrorContext,
+  path: string,
+  position: "an array item" | "the content root"
+): void {
+  if (isPlainObject(value) && isDirectiveOnly(value)) {
+    throw mergeError(
+      ctx,
+      path,
+      `a directive must be the value of a key whose base is an array, not ${position}`
+    );
+  }
+}
+
+function assertKeyedItems(
+  items: unknown[],
+  matchBy: string,
+  label: "base" | "overlay" | "$values",
+  ctx: ErrorContext,
+  path: string
+): void {
+  const problem = keyedItemsProblem(items, matchBy);
+  if (problem !== undefined) throw mergeError(ctx, path, `${label} ${problem}`);
+}
 
 function mergeByKey(
   base: unknown[],
   overlay: unknown[],
   matchKey: string,
-  ctx: MergeContext
+  ctx: MergeContext,
+  path: string
 ): unknown[] {
   const baseByKey = new Map<
     unknown,
     { item: Record<string, unknown>; index: number }
   >();
-  // findMatchKey guarantees every item in both arrays is a plain object with matchKey
+  // Callers guarantee every item in both arrays is a plain object with matchKey
   for (let i = 0; i < base.length; i++) {
     const item = base[i] as Record<string, unknown>;
     const keyValue = item[matchKey];
@@ -78,7 +168,12 @@ function mergeByKey(
     const baseEntry = baseByKey.get(keyValue);
     if (baseEntry) {
       baseByKey.set(keyValue, {
-        item: deepMerge(baseEntry.item, item, ctx),
+        item: mergeObjects(
+          baseEntry.item,
+          item,
+          ctx,
+          `${path}[${baseEntry.index}]`
+        ),
         index: baseEntry.index,
       });
     } else {
@@ -109,150 +204,222 @@ const arrayMergeStrategies: Map<ArrayMergeStrategy, ArrayMergeHandler> =
     ["prepend", (base, overlay) => [...overlay, ...base]],
     [
       "merge",
-      (base, overlay, ctx) => {
+      (base, overlay, ctx, path) => {
         const matchKey = findMatchKey(base, overlay);
         if (!matchKey) {
           return [...base, ...overlay];
         }
-        return mergeByKey(base, overlay, matchKey, ctx);
+        return mergeByKey(base, overlay, matchKey, ctx, path);
       },
     ],
   ]);
 
-/**
- * Checks if a value is an unresolved $arrayMerge directive object
- * (only contains $arrayMerge + $values keys, with a valid strategy and array values).
- */
 function isUnresolvedDirective(
   value: unknown
 ): value is Record<string, unknown> & { $values: unknown[] } {
   if (!isPlainObject(value)) return false;
-  const keys = Object.keys(value);
   return (
-    keys.length === 2 &&
-    keys.every((k) => XFG_DIRECTIVES.has(k)) &&
-    typeof value.$arrayMerge === "string" &&
-    arrayMergeStrategies.has(value.$arrayMerge as ArrayMergeStrategy) &&
+    isDirectiveOnly(value) &&
+    isArrayMergeStrategy(value.$arrayMerge) &&
     Array.isArray(value.$values)
   );
 }
 
 export interface MergeContext {
   defaultArrayStrategy: ArrayMergeStrategy;
+  /** Prefixes merge errors, e.g. the file name being merged. */
+  location?: string;
 }
 
 function mergeArrays(
   base: unknown[],
   overlay: unknown[],
   strategy: ArrayMergeStrategy,
-  ctx: MergeContext
+  ctx: MergeContext,
+  path: string
 ): unknown[] {
   const handler = arrayMergeStrategies.get(strategy);
   if (handler) {
-    return handler(base, overlay, ctx);
+    return handler(base, overlay, ctx, path);
   }
   return overlay;
 }
 
-/**
- * Deep merge two objects with configurable array handling.
- *
- * @param base - The base object
- * @param overlay - The overlay object (values override base)
- * @param ctx - Merge context with array strategies
- */
+/** `inherit` is stripped so it never lands in the merged block as content. */
+export function applyInherit(
+  base: Record<string, unknown> | false | undefined,
+  overlay: Record<string, unknown>
+): { base: Record<string, unknown>; overlay: Record<string, unknown> } {
+  const { inherit, ...rest } = overlay;
+  return { base: inherit === false || !base ? {} : base, overlay: rest };
+}
+
 export function deepMerge(
   base: Record<string, unknown>,
   overlay: Record<string, unknown>,
   ctx: MergeContext
 ): Record<string, unknown> {
+  assertNotDirective(base, ctx, "", "the content root");
+  assertNotDirective(overlay, ctx, "", "the content root");
+  return mergeObjects(base, overlay, ctx, "");
+}
+
+function mergeObjects(
+  base: Record<string, unknown>,
+  overlay: Record<string, unknown>,
+  ctx: MergeContext,
+  path: string
+): Record<string, unknown> {
   const result: Record<string, unknown> = { ...base };
 
   for (const [key, overlayValue] of Object.entries(overlay)) {
-    // Skip directive keys in output
-    if (XFG_DIRECTIVES.has(key)) continue;
-
-    const baseValue = base[key];
-
-    // If base is an unresolved directive (from a previous layer with no base array),
-    // resolve it to its $values array before proceeding with merge logic.
-    const resolvedBase = isUnresolvedDirective(baseValue)
-      ? baseValue.$values
-      : baseValue;
-
-    // Per-field $arrayMerge + $values directive
-    if (isPlainObject(overlayValue) && "$arrayMerge" in overlayValue) {
-      const strategy = overlayValue.$arrayMerge;
-      const values = overlayValue.$values;
-
-      if (
-        (strategy === "replace" ||
-          strategy === "append" ||
-          strategy === "prepend" ||
-          strategy === "merge") &&
-        Array.isArray(values) &&
-        Array.isArray(resolvedBase)
-      ) {
-        result[key] = mergeArrays(resolvedBase, values, strategy, ctx);
-        continue;
-      }
-    }
-
-    // Both are arrays — use default strategy
-    if (Array.isArray(resolvedBase) && Array.isArray(overlayValue)) {
-      result[key] = mergeArrays(
-        resolvedBase,
-        overlayValue,
-        ctx.defaultArrayStrategy,
-        ctx
-      );
-      continue;
-    }
-
-    // Both are plain objects — recurse
-    if (isPlainObject(resolvedBase) && isPlainObject(overlayValue)) {
-      result[key] = deepMerge(resolvedBase, overlayValue, ctx);
-      continue;
-    }
-
-    // Otherwise, overlay wins (including null values)
-    result[key] = overlayValue;
+    if (DIRECTIVE_KEYS.has(key)) continue;
+    result[key] = mergeValue(
+      base[key],
+      overlayValue,
+      ctx,
+      childPath(path, key)
+    );
   }
 
   return result;
 }
 
+function mergeValue(
+  baseValue: unknown,
+  overlayValue: unknown,
+  ctx: MergeContext,
+  path: string
+): unknown {
+  const resolvedBase = resolveBase(baseValue, ctx, path);
+  const overlayMatchBy = readDirective(overlayValue, ctx, path);
+
+  if (isArrayDirective(overlayValue)) {
+    const merged = applyArrayDirective(
+      resolvedBase,
+      overlayValue,
+      overlayMatchBy,
+      ctx,
+      path
+    );
+    if (merged !== undefined) return merged;
+  }
+
+  if (Array.isArray(resolvedBase) && Array.isArray(overlayValue)) {
+    return mergeArrays(
+      resolvedBase,
+      overlayValue,
+      ctx.defaultArrayStrategy,
+      ctx,
+      path
+    );
+  }
+
+  if (isPlainObject(resolvedBase) && isPlainObject(overlayValue)) {
+    return mergeObjects(resolvedBase, overlayValue, ctx, path);
+  }
+
+  return overlayValue;
+}
+
 /**
- * Strip xfg merge directive keys ($arrayMerge, $values) from an object.
- * Works recursively on nested objects and arrays.
- * Standard $-prefixed keys ($schema, $id, $ref, etc.) are preserved.
- *
- * When an unresolved directive object is found (only contains $arrayMerge + $values),
- * it is replaced with the $values array. This handles the case where a directive
- * had no base array to merge with.
+ * A directive left unresolved by an earlier layer with no base array acts as its $values.
+ * Any other base is returned as-is once its directive keys are valid.
+ */
+function resolveBase(base: unknown, ctx: MergeContext, path: string): unknown {
+  const matchBy = readDirective(base, ctx, path);
+  if (!isUnresolvedDirective(base)) return base;
+  if (matchBy !== undefined) {
+    assertKeyedItems(base.$values, matchBy, "base", ctx, path);
+  }
+  return base.$values;
+}
+
+function isArrayDirective(value: unknown): value is Record<string, unknown> {
+  return (
+    isPlainObject(value) && ("$arrayMerge" in value || "$matchBy" in value)
+  );
+}
+
+/** Returns undefined when the directive doesn't apply, so the caller falls back to a plain merge. */
+function applyArrayDirective(
+  base: unknown,
+  directive: Record<string, unknown>,
+  matchBy: string | undefined,
+  ctx: MergeContext,
+  path: string
+): unknown[] | undefined {
+  const strategy = directive.$arrayMerge;
+  const values = directive.$values;
+
+  if (matchBy !== undefined && Array.isArray(values)) {
+    assertKeyedItems(values, matchBy, "overlay", ctx, path);
+  }
+
+  if (
+    !isArrayMergeStrategy(strategy) ||
+    !Array.isArray(values) ||
+    !Array.isArray(base)
+  ) {
+    return undefined;
+  }
+
+  if (matchBy === undefined) {
+    return mergeArrays(base, values, strategy, ctx, path);
+  }
+  assertKeyedItems(base, matchBy, "base", ctx, path);
+  return mergeByKey(base, values, matchBy, ctx, path);
+}
+
+/**
+ * A valid directive-only object that is the value of a key had no base array
+ * to merge with, and is replaced with its $values array. A directive-only object
+ * that is invalid, an array item, or the root is a ValidationError.
  */
 export function stripMergeDirectives(
-  obj: Record<string, unknown>
+  obj: Record<string, unknown>,
+  location?: string
+): Record<string, unknown> {
+  const errCtx = { location };
+  assertNotDirective(obj, errCtx, "", "the content root");
+  return stripObject(obj, errCtx, "");
+}
+
+function stripItems(
+  items: unknown[],
+  errCtx: ErrorContext,
+  path: string
+): unknown[] {
+  return items.map((item, i) => {
+    if (!isPlainObject(item)) return item;
+    const itemPath = `${path}[${i}]`;
+    assertNotDirective(item, errCtx, itemPath, "an array item");
+    return stripObject(item, errCtx, itemPath);
+  });
+}
+
+function stripObject(
+  obj: Record<string, unknown>,
+  errCtx: ErrorContext,
+  path: string
 ): Record<string, unknown> {
   const result: Record<string, unknown> = {};
 
   for (const [key, value] of Object.entries(obj)) {
-    // Skip xfg directive keys only
-    if (XFG_DIRECTIVES.has(key)) continue;
+    if (DIRECTIVE_KEYS.has(key)) continue;
 
-    if (isPlainObject(value)) {
-      if (isUnresolvedDirective(value)) {
-        // Resolve to the $values array, stripping directives from items
-        result[key] = value.$values.map((item) =>
-          isPlainObject(item) ? stripMergeDirectives(item) : item
-        );
-      } else {
-        result[key] = stripMergeDirectives(value);
+    const keyPath = childPath(path, key);
+    // Validate before branching: an invalid directive is not resolved and would be stripped silently
+    const matchBy = readDirective(value, errCtx, keyPath);
+    if (isUnresolvedDirective(value)) {
+      if (matchBy !== undefined) {
+        assertKeyedItems(value.$values, matchBy, "$values", errCtx, keyPath);
       }
+      result[key] = stripItems(value.$values, errCtx, keyPath);
+    } else if (isPlainObject(value)) {
+      result[key] = stripObject(value, errCtx, keyPath);
     } else if (Array.isArray(value)) {
-      result[key] = value.map((item) =>
-        isPlainObject(item) ? stripMergeDirectives(item) : item
-      );
+      result[key] = stripItems(value, errCtx, keyPath);
     } else {
       result[key] = value;
     }
@@ -262,16 +429,13 @@ export function stripMergeDirectives(
 }
 
 export function createMergeContext(
-  defaultStrategy: ArrayMergeStrategy = "replace"
+  defaultStrategy: ArrayMergeStrategy = "replace",
+  location?: string
 ): MergeContext {
-  return {
-    defaultArrayStrategy: defaultStrategy,
-  };
+  return location === undefined
+    ? { defaultArrayStrategy: defaultStrategy }
+    : { defaultArrayStrategy: defaultStrategy, location };
 }
-
-// =============================================================================
-// Text Content Utilities
-// =============================================================================
 
 export function isTextContent(content: unknown): content is string | string[] {
   return (
@@ -281,23 +445,15 @@ export function isTextContent(content: unknown): content is string | string[] {
   );
 }
 
-/**
- * Merge two text content values.
- * For strings: overlay replaces base entirely.
- * For string arrays: applies merge strategy.
- * For mixed types: overlay replaces base.
- */
 export function mergeTextContent(
   base: string | string[],
   overlay: string | string[],
   strategy: ArrayMergeStrategy = "replace"
 ): string | string[] {
-  // If overlay is a string, it always replaces
   if (typeof overlay === "string") {
     return overlay;
   }
 
-  // If base is also an array, apply merge strategy
   if (Array.isArray(base)) {
     switch (strategy) {
       case "append":
@@ -310,6 +466,5 @@ export function mergeTextContent(
         return overlay;
     }
   }
-  // Base is string, overlay is array - overlay replaces
   return overlay;
 }

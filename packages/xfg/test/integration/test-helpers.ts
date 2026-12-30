@@ -1,17 +1,141 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import Bottleneck from "bottleneck";
 
 const execFileAsync = promisify(execFile);
 
-const limiter = new Bottleneck({
-  maxConcurrent: 2,
-  minTime: 2000,
+export type RequestClass = "read" | "write" | "create" | "cli" | "external";
+
+type PacedClass = Exclude<RequestClass, "cli" | "external">;
+
+// Per test process; up to 8 lanes share GH_PAT_ORG. Per lane, helper calls get 100 secondary-limit
+// points/min (of GitHub's 900) and 10 creations/min (of 80); xfg's own requests come on top.
+const limiters: Record<PacedClass, Bottleneck> = {
+  read: new Bottleneck({ maxConcurrent: 2, minTime: 500 }),
+  write: new Bottleneck({ maxConcurrent: 1, minTime: 1000 }),
+  create: new Bottleneck({
+    maxConcurrent: 1,
+    minTime: 1000,
+    reservoir: 3,
+    reservoirIncreaseAmount: 1,
+    reservoirIncreaseInterval: 6000,
+    reservoirIncreaseMaximum: 3,
+  }),
+};
+const pointsBudget = new Bottleneck({
+  reservoir: 40,
+  reservoirIncreaseAmount: 1,
+  // Bottleneck refills on a 250ms heartbeat, so the interval must be a multiple of it
+  reservoirIncreaseInterval: 500,
+  reservoirIncreaseMaximum: 40,
 });
+
+/** Cost of a request against GitHub's secondary rate limit (GET 1, mutation 5). */
+export function secondaryLimitPoints(requestClass: RequestClass): number {
+  if (requestClass === "cli" || requestClass === "external") return 0;
+  return requestClass === "read" ? 1 : 5;
+}
+
+const READ_SUBCOMMANDS = new Set(["list", "view", "status", "checks", "diff"]);
+const CREATE_SUBCOMMANDS = new Set(["create", "fork", "comment"]);
+
+/**
+ * Classify a command for pacing: GitHub reads, mutations and content-creating mutations
+ * (POST/PUT) are paced; xfg CLI runs and other tools (az, glab, curl, scripts) are not.
+ */
+export function classifyCommand(command: string): RequestClass {
+  const words = command.trim().split(/\s+/);
+  if (words[0] === "node" && words[1]?.endsWith("cli.js")) return "cli";
+  if (words[0] !== "gh") return "external";
+  if (words[1] !== "api") {
+    const sub = words[2] ?? "";
+    if (READ_SUBCOMMANDS.has(sub)) return "read";
+    return CREATE_SUBCOMMANDS.has(sub) ? "create" : "write";
+  }
+  if (words[2] === "graphql") {
+    return /\bmutation\b/.test(command) ? "write" : "read";
+  }
+  const method = /(?:--method[\s=]|-X\s*)([A-Za-z]+)/.exec(command)?.[1];
+  const verb =
+    method?.toUpperCase() ??
+    (/\s(?:-f|-F|--field|--raw-field|--input)[\s=]/.test(command)
+      ? "POST"
+      : "GET");
+  if (verb === "GET") return "read";
+  return verb === "POST" || verb === "PUT" ? "create" : "write";
+}
+
+interface RequestStats {
+  read: number;
+  write: number;
+  create: number;
+  cli: number;
+  external: number;
+  queueWaitMs: number;
+  maxQueueWaitMs: number;
+  rateLimitHits: number;
+}
+
+const stats: RequestStats = {
+  read: 0,
+  write: 0,
+  create: 0,
+  cli: 0,
+  external: 0,
+  queueWaitMs: 0,
+  maxQueueWaitMs: 0,
+  rateLimitHits: 0,
+};
+
+export function formatRequestStats(label: string, s: RequestStats): string {
+  const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
+  return [
+    `#### Requests: ${label}`,
+    "",
+    "| Class | Count |",
+    "| --- | --- |",
+    `| read | ${s.read} |`,
+    `| write | ${s.write} |`,
+    `| create | ${s.create} |`,
+    `| cli | ${s.cli} |`,
+    `| external | ${s.external} |`,
+    "",
+    `Limiter queue wait: ${seconds(s.queueWaitMs)} total, ${seconds(s.maxQueueWaitMs)} max. Rate-limit hits: ${s.rateLimitHits}.`,
+    "",
+  ].join("\n");
+}
+
+process.once("exit", () => {
+  const total =
+    stats.read + stats.write + stats.create + stats.cli + stats.external;
+  if (total === 0) return;
+  const shard = process.env.XFG_TEST_SHARD;
+  const label = `${basename(process.argv[1] ?? "unknown")}${shard ? ` (shard ${shard})` : ""}`;
+  const text = formatRequestStats(label, stats);
+  process.stderr.write(`\n${text}\n`);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${text}\n`);
+  }
+});
+
+/**
+ * Whether test number `index` (0-based, in file order) runs in this shard.
+ * `shard` is XFG_TEST_SHARD, e.g. "1/2"; tests are dealt round-robin.
+ */
+export function inShard(index: number, shard: string | undefined): boolean {
+  if (!shard) return true;
+  const match = /^(\d+)\/(\d+)$/.exec(shard);
+  const part = Number(match?.[1]);
+  const total = Number(match?.[2]);
+  if (!match || total < 1 || part < 1 || part > total) {
+    throw new Error(`XFG_TEST_SHARD must look like 1/2, got "${shard}"`);
+  }
+  return index % total === part - 1;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -24,7 +148,7 @@ export const repoRoot = join(projectRoot, "../..");
  * Execute a shell command and return output.
  * This helper is only used in integration tests with hardcoded commands.
  * The commands are controlled and not derived from external/user input.
- * All outbound commands are paced through a shared bottleneck limiter.
+ * Commands are paced per request class (see classifyCommand).
  *
  * Note: Uses execFile("sh", ["-c", command]) which requires shell features
  * (pipes, env expansion). All command arguments are controlled test constants
@@ -38,7 +162,13 @@ export async function exec(
     quiet?: boolean;
   }
 ): Promise<string> {
-  return limiter.schedule(async () => {
+  const requestClass = classifyCommand(command);
+  const queuedAt = Date.now();
+  const run = async (): Promise<string> => {
+    const waitMs = Date.now() - queuedAt;
+    stats[requestClass]++;
+    stats.queueWaitMs += waitMs;
+    stats.maxQueueWaitMs = Math.max(stats.maxQueueWaitMs, waitMs);
     try {
       const { stdout } = await execFileAsync("sh", ["-c", command], {
         cwd: options?.cwd ?? projectRoot,
@@ -56,27 +186,33 @@ export async function exec(
       }
       throw error;
     }
-  });
+  };
+  if (requestClass === "cli" || requestClass === "external") return run();
+  const weight = secondaryLimitPoints(requestClass);
+  return limiters[requestClass].schedule(() =>
+    pointsBudget.schedule({ weight }, run)
+  );
 }
+
+// Status codes must follow an HTTP/status prefix: bare digits also match
+// the Date.now() timestamps in generateRepoName() repo names.
+const HTTP_429 = /(?:HTTP(?:\/[\d.]+)?|status(?:\s+code)?:?)\s*429\b/i;
+const HTTP_5XX = /(?:HTTP(?:\/[\d.]+)?|status(?:\s+code)?:?)\s*50[0234]\b/i;
 
 /**
  * Transient HTTP error patterns from the GitHub API that warrant a retry.
  */
 const TRANSIENT_ERROR_PATTERNS = [
-  // HTTP status codes and server errors
-  /502/i,
-  /503/i,
-  /504/i,
-  /500/i,
+  HTTP_5XX,
   /Server Error/i,
   /Service Unavailable/i,
+  /Bad Gateway/i,
   /rate limit/i,
   /secondary rate/i,
   /abuse detection/i,
   /too many requests/i,
   /retry-after/i,
-  /429/,
-  /403.*rate/i,
+  HTTP_429,
   // Network / timeout errors (covers az, glab, curl)
   /timed?\s*out/i,
   /ETIMEDOUT/,
@@ -90,7 +226,6 @@ const TRANSIENT_ERROR_PATTERNS = [
   /internal\s*server\s*error/i,
   /temporary\s*(failure|error)/i,
   /please try again later/i,
-  // DNS
   /could\s*not\s*resolve\s*host/i,
   /unable\s*to\s*access/i,
 ];
@@ -105,9 +240,16 @@ const RATE_LIMIT_PATTERNS = [
   /secondary rate/i,
   /abuse detection/i,
   /too many requests/i,
-  /429/,
-  /403.*rate/i,
+  HTTP_429,
 ];
+
+export function isTransientErrorText(text: string): boolean {
+  return TRANSIENT_ERROR_PATTERNS.some((p) => p.test(text));
+}
+
+export function isRateLimitText(text: string): boolean {
+  return RATE_LIMIT_PATTERNS.some((p) => p.test(text));
+}
 
 /**
  * Parse a Retry-After value from error text (seconds → ms).
@@ -120,9 +262,6 @@ function parseRetryAfter(errorText: string): number | null {
   return null;
 }
 
-/**
- * Async delay helper.
- */
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -169,14 +308,15 @@ export async function withTestRetry<T>(
           ? `${error.message} ${(error as { stderr?: string }).stderr ?? ""} ${(error as { stdout?: string }).stdout ?? ""}`
           : String(error);
 
-      const isRateLimit = RATE_LIMIT_PATTERNS.some((p) => p.test(errorText));
+      const isRateLimit = isRateLimitText(errorText);
 
       let waitMs: number;
       if (isRateLimit) {
+        stats.rateLimitHits++;
         const retryAfter = parseRetryAfter(errorText);
         waitMs = retryAfter ?? 60_000;
         console.log(
-          `  ${description}: attempt ${attempt}/${retries + 1} hit rate limit, waiting ${waitMs}ms...`
+          `::warning title=Rate limited::${description}: attempt ${attempt}/${retries + 1} hit a rate limit at ${new Date().toISOString()}, waiting ${waitMs}ms`
         );
       } else {
         waitMs = baseDelayMs * 2 ** (attempt - 1);
@@ -189,7 +329,6 @@ export async function withTestRetry<T>(
     }
   }
 
-  // Unreachable — loop always returns or throws
   throw new Error("withTestRetry: unexpected code path");
 }
 
@@ -252,9 +391,7 @@ export async function execWithRetry(
           message?: string;
         };
         const errorText = `${err.message ?? ""} ${err.stderr ?? ""} ${err.stdout ?? ""}`;
-        const isTransient = TRANSIENT_ERROR_PATTERNS.some((p) =>
-          p.test(errorText)
-        );
+        const isTransient = isTransientErrorText(errorText);
         if (!isTransient) {
           throw Object.assign(new Error(`Permanent error: ${errorText}`), {
             permanent: true,
@@ -269,6 +406,16 @@ export async function execWithRetry(
       description: `exec: ${command.slice(0, 80)}`,
     }
   );
+}
+
+/**
+ * True only for a 404 from gh/az/glab/curl. Any other failure (5xx, rate
+ * limit, auth) must not be mistaken for "resource absent".
+ */
+export function isNotFoundError(error: unknown): boolean {
+  const err = error as { message?: string; stderr?: string; stdout?: string };
+  const text = `${err?.message ?? ""} ${err?.stderr ?? ""} ${err?.stdout ?? ""}`;
+  return /HTTP 404|Not Found/i.test(text);
 }
 
 /**
@@ -349,7 +496,6 @@ export async function waitForFileDeleted(
           `gh api repos/${repo}/contents/${filePath} --jq '.sha'`,
           envOptions
         );
-        // If exec succeeded, file still exists — throw to trigger retry
         throw new Error(`File ${filePath} still exists`);
       } catch (error) {
         if (
@@ -358,50 +504,14 @@ export async function waitForFileDeleted(
         ) {
           throw error;
         }
-        // exec() threw — file is gone (404)
+        if (!isNotFoundError(error)) {
+          throw error;
+        }
         console.log(`  File ${filePath} confirmed deleted`);
       }
     },
     { description: `file ${filePath} deleted in ${repo}` }
   );
-}
-
-/**
- * List all rulesets on a repo via GitHub API.
- * Note: repo is a hardcoded test constant, not user input.
- */
-export async function listRulesets(
-  repo: string,
-  envOptions?: { env: Record<string, string | undefined> }
-): Promise<Array<{ id: number; name: string }>> {
-  try {
-    const json = await execWithRetry(
-      `gh api repos/${repo}/rulesets`,
-      envOptions
-    );
-    return JSON.parse(json) as Array<{ id: number; name: string }>;
-  } catch {
-    return [];
-  }
-}
-
-/**
- * List all labels on a repo via GitHub API.
- * Note: repo is a hardcoded test constant, not user input.
- */
-export async function listLabels(
-  repo: string,
-  envOptions?: { env: Record<string, string | undefined> }
-): Promise<Array<{ name: string; color: string }>> {
-  try {
-    const json = await execWithRetry(
-      `gh api repos/${repo}/labels --paginate`,
-      envOptions
-    );
-    return JSON.parse(json) as Array<{ name: string; color: string }>;
-  } catch {
-    return [];
-  }
 }
 
 /**
@@ -446,9 +556,6 @@ export async function waitForCommitVerified(
 // All inputs are controlled test constants (owner, repoName from
 // randomBytes), not user input. Uses the same exec() wrapper above.
 
-/**
- * Generate a unique ephemeral repo name for lifecycle tests.
- */
 export function generateRepoName(prefix = "lifecycle"): string {
   return `xfg-${prefix}-test-${Date.now()}-${randomBytes(3).toString("hex")}`;
 }
@@ -518,20 +625,25 @@ export async function repoExists(
   envOptions?: { env: Record<string, string | undefined> }
 ): Promise<boolean> {
   try {
-    await execWithRetry(`gh api repos/${owner}/${repoName} --jq '.full_name'`, {
-      ...envOptions,
-      quiet: true,
-    });
+    await withTestRetry(
+      () =>
+        exec(`gh api repos/${owner}/${repoName} --jq '.full_name'`, {
+          ...envOptions,
+          quiet: true,
+        }),
+      { description: `repo ${owner}/${repoName} visible` }
+    );
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (isNotFoundError(error)) return false;
+    throw error;
   }
 }
 
 /**
- * Check whether a repo exists with a single API call, no retries.
+ * Check whether a repo exists without waiting for a 404 to change.
  * Use this when asserting a repo should NOT exist (e.g. after a dry-run),
- * where a 404 is the expected outcome.
+ * where a 404 is the expected outcome. Transient errors are still retried.
  */
 export async function repoExistsNoRetry(
   owner: string,
@@ -539,18 +651,20 @@ export async function repoExistsNoRetry(
   envOptions?: { env: Record<string, string | undefined> }
 ): Promise<boolean> {
   try {
-    await exec(`gh api repos/${owner}/${repoName} --jq '.full_name'`, {
+    await execWithRetry(`gh api repos/${owner}/${repoName} --jq '.full_name'`, {
       ...envOptions,
       quiet: true,
     });
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if (isNotFoundError(error)) return false;
+    throw error;
   }
 }
 
 /**
  * Check whether a repo is a fork of a given upstream.
+ * API errors propagate so a failed lookup never reads as "not a fork".
  */
 export async function isForkedFrom(
   owner: string,
@@ -558,108 +672,92 @@ export async function isForkedFrom(
   upstreamFullName: string,
   envOptions?: { env: Record<string, string | undefined> }
 ): Promise<boolean> {
+  const parentName = await execWithRetry(
+    `gh api repos/${owner}/${repoName} --jq '.parent.full_name'`,
+    envOptions
+  );
+  return parentName === upstreamFullName;
+}
+
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+async function listOrEmpty(
+  run: (command: string) => Promise<string>,
+  command: string
+): Promise<string[]> {
   try {
-    const parentName = await execWithRetry(
-      `gh api repos/${owner}/${repoName} --jq '.parent.full_name'`,
-      envOptions
-    );
-    return parentName === upstreamFullName;
+    return (await run(command)).split("\n").filter(Boolean);
   } catch {
-    return false;
+    return [];
   }
 }
 
 /**
- * Reset an ephemeral test repo to a clean state:
- * close open PRs, delete non-default branches, delete all files on main,
- * delete rulesets, and optionally delete labels.
+ * Reset an ephemeral test repo to a clean state: delete rulesets, close open
+ * PRs, delete non-default branches, and empty main in one commit. Labels are
+ * kept unless `deleteLabels` is set.
  *
  * Note: repo is a hardcoded test constant (e.g. "spruyt-labs/xfg-sync-test-..."),
  * not user input.
  */
 export async function resetTestRepo(
   repo: string,
-  _options?: { deleteLabels?: boolean }
+  options: { deleteLabels?: boolean } = {},
+  run: (command: string) => Promise<string> = (command) =>
+    execWithRetry(command, { quiet: true })
 ): Promise<void> {
   console.log("\n=== Resetting ephemeral repo ===\n");
-  // Close open PRs
-  try {
-    const prs = await exec(`gh api repos/${repo}/pulls --jq '.[].number'`);
-    for (const pr of prs.split("\n").filter(Boolean)) {
-      await exec(
-        `gh api --method PATCH repos/${repo}/pulls/${pr} -f state=closed`
-      );
+  const [rulesets, prs, branches, labels, head] = await Promise.all([
+    listOrEmpty(run, `gh api repos/${repo}/rulesets --jq '.[].id'`),
+    listOrEmpty(run, `gh api repos/${repo}/pulls --jq '.[].number'`),
+    listOrEmpty(run, `gh api repos/${repo}/branches --jq '.[].name'`),
+    options.deleteLabels
+      ? listOrEmpty(run, `gh api repos/${repo}/labels --jq '.[].name'`)
+      : Promise.resolve([]),
+    run(
+      `gh api repos/${repo}/branches/main --jq '.commit.sha + " " + .commit.commit.tree.sha'`
+    ),
+  ]);
+
+  // Rulesets first: they can block the branch deletes and the update to main
+  const cleanup = [
+    ...rulesets.map(
+      (id) => `gh api --method DELETE repos/${repo}/rulesets/${id}`
+    ),
+    ...prs.map(
+      (pr) => `gh api --method PATCH repos/${repo}/pulls/${pr} -f state=closed`
+    ),
+    ...branches
+      .filter((branch) => branch !== "main")
+      .map(
+        (branch) =>
+          `gh api --method DELETE repos/${repo}/git/refs/heads/${branch}`
+      ),
+    ...labels.map(
+      (label) =>
+        `gh api --method DELETE repos/${repo}/labels/${encodeURIComponent(label)}`
+    ),
+  ];
+  for (const command of cleanup) {
+    try {
+      await run(command);
+    } catch {
+      /* already gone */
     }
-  } catch {
-    /* no PRs */
   }
-  // Delete non-default branches
-  try {
-    const branches = await exec(
-      `gh api repos/${repo}/branches --jq '.[].name'`
+
+  const [headSha, treeSha] = head.split(" ");
+  if (treeSha !== EMPTY_TREE) {
+    const commitSha = await run(
+      `gh api --method POST repos/${repo}/git/commits -f message=reset -f tree=${EMPTY_TREE} -f 'parents[]=${headSha}' --jq '.sha'`
     );
-    for (const branch of branches.split("\n").filter(Boolean)) {
-      if (branch !== "main") {
-        try {
-          await exec(
-            `gh api --method DELETE repos/${repo}/git/refs/heads/${branch}`
-          );
-        } catch {
-          /* already gone */
-        }
-      }
-    }
-  } catch {
-    /* no branches */
-  }
-  // Delete all files on main
-  try {
-    const files = await exec(`gh api repos/${repo}/contents --jq '.[].name'`);
-    for (const file of files.split("\n").filter(Boolean)) {
-      try {
-        const sha = await exec(
-          `gh api repos/${repo}/contents/${file} --jq '.sha'`
-        );
-        await exec(
-          `gh api --method DELETE repos/${repo}/contents/${file} -f message="reset" -f sha="${sha}"`
-        );
-      } catch {
-        /* ignore */
-      }
-    }
-  } catch {
-    /* empty repo */
-  }
-  // Delete rulesets
-  try {
-    const rulesets = await exec(`gh api repos/${repo}/rulesets --jq '.[].id'`);
-    for (const id of rulesets.split("\n").filter(Boolean)) {
-      await exec(`gh api --method DELETE repos/${repo}/rulesets/${id}`);
-    }
-  } catch {
-    /* no rulesets */
-  }
-  // Delete labels
-  try {
-    const labels = await exec(`gh api repos/${repo}/labels --jq '.[].name'`);
-    for (const label of labels.split("\n").filter(Boolean)) {
-      try {
-        await exec(
-          `gh api --method DELETE repos/${repo}/labels/${encodeURIComponent(label)}`
-        );
-      } catch {
-        /* ignore */
-      }
-    }
-  } catch {
-    /* no labels */
+    await run(
+      `gh api --method PATCH repos/${repo}/git/refs/heads/main -f sha=${commitSha}`
+    );
   }
   console.log("=== Reset complete ===\n");
 }
 
-/**
- * Write a YAML config file and return its path.
- */
 export function writeConfig(tmpDir: string, configYaml: string): string {
   const configPath = join(
     tmpDir,

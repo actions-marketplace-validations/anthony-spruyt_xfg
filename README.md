@@ -8,8 +8,6 @@ Manage files, settings, and repositories across GitHub, Azure DevOps, and GitLab
 
 Define your organization's standards once. xfg creates PRs to sync config files, applies repository settings and rulesets via API, and can even create, fork, or migrate repositories — all from one config file.
 
-**[Full Documentation](https://anthony-spruyt.github.io/xfg/)**
-
 ## Quick Start
 
 ### GitHub Action
@@ -26,8 +24,8 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: anthony-spruyt/xfg@v6 # x-release-please-major
+      - uses: actions/checkout@v7
+      - uses: anthony-spruyt/xfg@v9 # x-release-please-major
         with:
           config: ./sync-config.yaml
           github-token: ${{ secrets.GH_PAT }} # PAT with repo scope for cross-repo access
@@ -46,51 +44,6 @@ gh auth login
 xfg sync --config ./config.yaml
 ```
 
-### Example Config
-
-```yaml
-# sync-config.yaml
-id: my-org-standards
-
-files:
-  .prettierrc.json:
-    content:
-      semi: false
-      singleQuote: true
-      tabWidth: 2
-
-settings:
-  repo:
-    allowSquashMerge: true
-    deleteBranchOnMerge: true
-    vulnerabilityAlerts: true
-    secretScanning: true
-
-  rulesets:
-    main-protection:
-      target: branch
-      enforcement: active
-      conditions:
-        refName:
-          include: [refs/heads/main]
-          exclude: []
-      rules:
-        - type: pull_request
-          parameters:
-            requiredApprovingReviewCount: 1
-        - type: required_status_checks
-          parameters:
-            requiredStatusChecks:
-              - context: "ci/build"
-
-repos:
-  - git:
-      - git@github.com:your-org/frontend-app.git
-      - git@github.com:your-org/backend-api.git
-```
-
-**Result:** PRs are created with `.prettierrc.json` files, and repos get standardized merge options, security settings, and branch protection rulesets.
-
 ## Documentation
 
-See **[anthony-spruyt.github.io/xfg](https://anthony-spruyt.github.io/xfg/)** for the full feature list, configuration reference, examples, platform setup, and troubleshooting.
+See **[anthony-spruyt.github.io/xfg](https://anthony-spruyt.github.io/xfg/)** for the full feature list, [configuration reference](https://anthony-spruyt.github.io/xfg/latest/reference/config-schema/), [CLI options](https://anthony-spruyt.github.io/xfg/latest/reference/cli-options/), examples, platform setup, and troubleshooting.
